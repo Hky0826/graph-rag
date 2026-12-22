@@ -1,15 +1,15 @@
+"""The graph of names found in the documents, and the walks over it."""
 from __future__ import annotations
 
-import re
+import math
 from collections import Counter, defaultdict, deque
-from dataclasses import dataclass, field
-from typing import Any
+from dataclasses import dataclass, field, replace
+from typing import Any, Iterable, Sequence
 
-from graph_rag.ingest import Triple
+from graph_rag.ingest import CO_OCCURS, Triple
+from graph_rag.text import words
 
-
-def _words(text: str) -> list[str]:
-    return re.findall(r"[a-z0-9_]+(?:-[a-z0-9_]+)*", text.lower())
+STATED, CO_OCCURRENCE = 1.5, 0.5  # edge weight added by each statement or shared paragraph
 
 
 @dataclass
@@ -17,213 +17,194 @@ class GraphEdge:
     source: str
     target: str
     relation: str
-    weight: float = 1.0
+    weight: float = 0.0
     chunk_ids: set[str] = field(default_factory=set)
+
+    @property
+    def stated(self) -> bool:
+        return self.relation != CO_OCCURS
+
+    def starting_at(self, node: str) -> GraphEdge:
+        """The edge as seen from `node`. Only co-occurrence reads the same both ways."""
+        if self.stated or self.source == node:
+            return self
+        return replace(self, source=self.target, target=self.source)
 
 
 @dataclass
-class GraphTraversalHit:
+class GraphHit:
     chunk_id: str
     score: float
-    path: list[str]
+    path: list[GraphEdge]
 
 
 class KnowledgeGraph:
-    """Directed multi-relation Knowledge Graph with community detection and multi-hop traversal."""
-
     def __init__(self) -> None:
-        self.nodes: dict[str, dict[str, Any]] = {}  # canonical_id -> {"label": str, "chunks": set[str]}
-        self.adj: dict[str, list[GraphEdge]] = defaultdict(list)
-        self.rev_adj: dict[str, list[GraphEdge]] = defaultdict(list)
-        self.edge_index: dict[tuple[str, str, str], GraphEdge] = {}
+        self.nodes: dict[str, dict[str, Any]] = {}  # id -> {"label": str, "chunks": set[str]}
+        self.edges: dict[tuple[str, str, str], GraphEdge] = {}
+        self._touching: dict[str, list[GraphEdge]] = defaultdict(list)
 
     @staticmethod
     def canonical(name: str) -> str:
-        return " ".join(name.strip().lower().split())
+        return " ".join(words(name))
 
-    def add_entity(self, name: str, chunk_id: str | None = None) -> str:
-        cid = self.canonical(name)
-        if cid not in self.nodes:
-            self.nodes[cid] = {"label": name.strip(), "chunks": set()}
-        if chunk_id:
-            self.nodes[cid]["chunks"].add(chunk_id)
-        return cid
+    def add_entity(self, name: str, chunk_id: str) -> str:
+        node = self.canonical(name)
+        self.nodes.setdefault(node, {"label": name, "chunks": set()})["chunks"].add(chunk_id)
+        return node
 
     def add_triple(self, triple: Triple) -> None:
-        s = self.add_entity(triple.subject, triple.chunk_id)
-        o = self.add_entity(triple.obj, triple.chunk_id)
-        weight = 0.5 if triple.relation == "CO_OCCURS" else 1.5
-        key = (s, triple.relation, o)
-        if key in self.edge_index:
-            edge = self.edge_index[key]
-            edge.weight += weight
-            edge.chunk_ids.add(triple.chunk_id)
-        else:
-            edge = GraphEdge(
-                source=s,
-                target=o,
-                relation=triple.relation,
-                weight=weight,
-                chunk_ids={triple.chunk_id},
-            )
-            self.edge_index[key] = edge
-            self.adj[s].append(edge)
-            self.rev_adj[o].append(edge)
+        source = self.add_entity(triple.subject, triple.chunk_id)
+        target = self.add_entity(triple.obj, triple.chunk_id)
+        if source == target:
+            return
+        if triple.relation == CO_OCCURS:
+            source, target = sorted((source, target))
+        key = (source, triple.relation, target)
+        edge = self.edges.get(key)
+        if edge is None:
+            edge = self.edges[key] = GraphEdge(source, target, triple.relation)
+            self._touching[source].append(edge)
+            self._touching[target].append(edge)
+        edge.weight += CO_OCCURRENCE if triple.relation == CO_OCCURS else STATED
+        edge.chunk_ids.add(triple.chunk_id)
 
-    def match_seed_entities(self, query: str, limit: int = 6) -> list[str]:
-        """Finds graph entities named in the query. Matches whole words only."""
-        q_tokens = _words(query)
-        q_text = f" {' '.join(q_tokens)} "
-        q_set = set(q_tokens)
-        exact: list[tuple[int, str]] = []
-        partial: list[tuple[float, str]] = []
-        for cid in self.nodes:
-            tokens = _words(cid)
-            if not tokens:
-                continue
-            if f" {' '.join(tokens)} " in q_text:
-                exact.append((len(cid), cid))
-                continue
-            overlap = len(q_set & set(tokens)) / len(set(tokens))
-            if overlap >= 0.5:
-                partial.append((overlap, cid))
-        exact.sort(key=lambda x: (-x[0], x[1]))
-        partial.sort(key=lambda x: (-x[0], x[1]))
-        # Partial matches are only a fallback for queries that name no entity exactly.
-        return [cid for _, cid in (exact or partial)[:limit]]
+    def label(self, node: str) -> str:
+        return self.nodes[node]["label"]
 
-    def _neighbors(self, node: str) -> list[tuple[str, GraphEdge, bool]]:
-        out = [(e.target, e, True) for e in self.adj.get(node, [])]
-        return out + [(e.source, e, False) for e in self.rev_adj.get(node, [])]
+    def neighbors(self, node: str) -> list[tuple[str, GraphEdge]]:
+        """Adjacent entities with the edge that links them, strongest first."""
+        edges = sorted(self._touching.get(node, []), key=lambda e: (not e.stated, -e.weight))
+        return [(e.target if e.source == node else e.source, e) for e in edges]
 
-    @staticmethod
-    def _arrow(edge: GraphEdge, forward: bool) -> str:
-        tag = edge.relation.split(":")[-1]
-        return f"--[{tag}]-->" if forward else f"<--[{tag}]--"
+    def entities_in(self, query: str, limit: int = 6) -> list[str]:
+        """Entities named in the query, longest name first. Matches whole words only."""
+        text = f" {' '.join(words(query))} "
+        found = [node for node in self.nodes if f" {node} " in text]
+        # "Bad Request" in the query should not also match an entity called "Request".
+        found = [n for n in found if not any(n != m and f" {n} " in f" {m} " for m in found)]
+        return sorted(found, key=lambda n: (-len(n), n))[:limit]
 
-    def find_path(self, source: str, target: str, max_hops: int = 4) -> list[str]:
-        """Shortest path between two entities, preferring typed relations over co-occurrence."""
-        src, dst = self.canonical(source), self.canonical(target)
-        if src not in self.nodes or dst not in self.nodes or src == dst:
+    def find_path(self, source: str, target: str, max_hops: int = 4) -> list[GraphEdge]:
+        """Shortest chain of edges between two entities. Prefers stated relations throughout."""
+        source, target = self.canonical(source), self.canonical(target)
+        if source not in self.nodes or target not in self.nodes or source == target:
             return []
-        for typed_only in (True, False):
-            queue: deque[tuple[str, int, list[str]]] = deque([(src, 0, [self.nodes[src]["label"]])])
-            visited = {src}
+        for stated_only in (True, False):
+            queue: deque[tuple[str, list[GraphEdge]]] = deque([(source, [])])
+            visited = {source}
             while queue:
-                curr, depth, path = queue.popleft()
-                if depth >= max_hops:
+                current, path = queue.popleft()
+                if len(path) >= max_hops:
                     continue
-                for nxt, edge, forward in self._neighbors(curr):
-                    if nxt in visited or (typed_only and edge.relation == "CO_OCCURS"):
+                for other, edge in self.neighbors(current):
+                    if other in visited or (stated_only and not edge.stated):
                         continue
-                    new_path = path + [self._arrow(edge, forward), self.nodes[nxt]["label"]]
-                    if nxt == dst:
-                        return new_path
-                    visited.add(nxt)
-                    queue.append((nxt, depth + 1, new_path))
+                    step = path + [edge.starting_at(current)]
+                    if other == target:
+                        return step
+                    visited.add(other)
+                    queue.append((other, step))
         return []
 
-    def traverse_multi_hop(
-        self, seed_entities: list[str], max_hops: int = 2, decay: float = 0.65
-    ) -> list[GraphTraversalHit]:
-        """Spreads relevance from the seed entities along edges, decaying with each hop.
+    def walk(self, seeds: Iterable[str], max_hops: int = 2, decay: float = 0.65) -> list[GraphHit]:
+        """Ranks chunks by the entities they mention, spreading out from the seed entities.
 
-        An entity's score is the sum over seeds of its best path strength, so an entity linked to
-        several query entities ranks above one linked to a single entity. A chunk scores the sum
-        of the edges and entities it supports, damped so that long chunks do not win by size.
+        A seed starts at 1. Each hop multiplies by `decay` and by the strength of the edge, so a
+        stated relation carries three times as far as sharing a paragraph once. A chunk adds up its
+        entities, and rare entities count for more than ones that are mentioned everywhere.
         """
-        entity_scores: dict[str, float] = defaultdict(float)
-        chunk_scores: dict[str, dict[str, tuple[float, list[str]]]] = defaultdict(dict)
-
-        def credit(chunk_id: str, key: str, score: float, path: list[str]) -> None:
-            if score > chunk_scores[chunk_id].get(key, (0.0, []))[0]:
-                chunk_scores[chunk_id][key] = (score, path)
-
-        for seed in seed_entities:
-            if seed not in self.nodes:
+        reached: dict[str, tuple[float, list[GraphEdge]]] = {}
+        queue: deque[tuple[str, float, list[GraphEdge]]] = deque()
+        for seed in seeds:
+            if seed in self.nodes:
+                reached[seed] = (1.0, [])
+                queue.append((seed, 1.0, []))
+        while queue:
+            node, strength, path = queue.popleft()
+            if len(path) >= max_hops or strength < reached[node][0]:
                 continue
-            best: dict[str, float] = {seed: 1.0}
-            queue: deque[tuple[str, int, list[str]]] = deque([(seed, 0, [self.nodes[seed]["label"]])])
-            for chunk_id in self.nodes[seed]["chunks"]:
-                credit(chunk_id, seed, 1.0, [self.nodes[seed]["label"]])
-            while queue:
-                curr, depth, path = queue.popleft()
-                if depth >= max_hops:
-                    continue
-                for nxt, edge, forward in self._neighbors(curr):
-                    step = best[curr] * decay * min(1.0, edge.weight / 1.5)
-                    new_path = path + [self._arrow(edge, forward), self.nodes[nxt]["label"]]
-                    for chunk_id in edge.chunk_ids:
-                        credit(chunk_id, nxt, step, new_path)
-                    if step > best.get(nxt, 0.0):
-                        best[nxt] = step
-                        queue.append((nxt, depth + 1, new_path))
-            for node, score in best.items():
-                entity_scores[node] += score
-                if node != seed:
-                    for chunk_id in self.nodes[node]["chunks"]:
-                        credit(chunk_id, node, score * 0.5, [])
+            for other, edge in self.neighbors(node):
+                step = strength * decay * min(1.0, edge.weight / STATED)
+                if step > reached.get(other, (0.0, []))[0]:
+                    reached[other] = (step, path + [edge])
+                    queue.append((other, step, path + [edge]))
 
-        hits: list[GraphTraversalHit] = []
-        for chunk_id, parts in chunk_scores.items():
-            ranked = sorted(parts.items(), key=lambda kv: (-kv[1][0], kv[0]))
-            score = sum(
-                value * max(1.0, entity_scores.get(node, 0.0)) / (rank + 1)
-                for rank, (node, (value, _)) in enumerate(ranked)
-            )
-            path = max((p for _, p in parts.values()), key=len, default=[])
-            hits.append(GraphTraversalHit(chunk_id=chunk_id, score=score, path=path))
-        hits.sort(key=lambda h: (-h.score, h.chunk_id))
-        return hits
+        total = len({c for info in self.nodes.values() for c in info["chunks"]})
+        scores: dict[str, float] = defaultdict(float)
+        best: dict[str, tuple[float, list[GraphEdge]]] = {}
+        for node, (strength, path) in reached.items():
+            chunk_ids = self.nodes[node]["chunks"]
+            value = strength * math.log(1 + total / len(chunk_ids))
+            for chunk_id in chunk_ids:
+                scores[chunk_id] += value
+                if value > best.get(chunk_id, (0.0, []))[0]:
+                    best[chunk_id] = (value, path)
+        hits = [GraphHit(chunk_id, score, best[chunk_id][1]) for chunk_id, score in scores.items()]
+        return sorted(hits, key=lambda h: (-h.score, h.chunk_id))
 
-    def detect_communities(self, iterations: int = 8) -> dict[int, list[str]]:
-        """Deterministic label propagation community detection over the knowledge graph."""
-        labels = {cid: idx for idx, cid in enumerate(sorted(self.nodes))}
-        nodes_sorted = sorted(self.nodes)
+    def neighborhood(
+        self, focus: Iterable[str], limit: int = 14, path: Sequence[GraphEdge] = ()
+    ) -> dict[str, Any]:
+        """A small, drawable subgraph around the focus entities. Edges on `path` are always kept.
 
+        Keeps every stated relation, and only as many co-occurrence links as it takes to hold the
+        picture together. Drawing all of them turns any real corpus into a hairball.
+        """
+        focus = [n for n in dict.fromkeys(focus) if n in self.nodes]
+        keep = focus[:limit]
+        rings = [[other for other, _ in self.neighbors(node)] for node in keep]
+        for position in range(max(map(len, rings), default=0)):
+            for ring in rings:
+                if position < len(ring) and ring[position] not in keep and len(keep) < limit:
+                    keep.append(ring[position])
+
+        chosen, group = set(keep), {n: n for n in keep}
+
+        def root(node: str) -> str:
+            while group[node] != node:
+                node = group[node]
+            return node
+
+        drawn: dict[frozenset[str], GraphEdge] = {}
+        ranked = sorted(
+            self.edges.values(),
+            key=lambda e: (not e.stated, not {e.source, e.target} & set(focus), -e.weight, e.source, e.target),
+        )
+        for edge in [*path, *ranked]:
+            if edge.source in chosen and edge.target in chosen:
+                a, b, pair = root(edge.source), root(edge.target), frozenset((edge.source, edge.target))
+                if a != b or (edge.stated and pair not in drawn):
+                    drawn[pair] = edge
+                    group[a] = b
+        return {
+            "focus": focus,
+            "nodes": [{"id": n, "label": self.label(n)} for n in keep],
+            "edges": [
+                {"source": e.source, "target": e.target, "relation": e.relation, "stated": e.stated}
+                for e in drawn.values()
+            ],
+        }
+
+    def communities(self, iterations: int = 20) -> list[list[str]]:
+        """Clusters of entities by label propagation, largest first. Members are most linked first."""
+        labels = {node: node for node in self.nodes}
         for _ in range(iterations):
             changed = False
-            for node in nodes_sorted:
-                neighbor_weights: Counter[int] = Counter()
-                for e in self.adj.get(node, []):
-                    neighbor_weights[labels[e.target]] += e.weight
-                for e in self.rev_adj.get(node, []):
-                    neighbor_weights[labels[e.source]] += e.weight
-                if not neighbor_weights:
-                    continue
-                best_label = min(
-                    neighbor_weights.keys(),
-                    key=lambda lbl: (-neighbor_weights[lbl], lbl),
-                )
-                if best_label != labels[node]:
-                    labels[node] = best_label
-                    changed = True
+            for node in sorted(self.nodes):
+                votes: Counter[str] = Counter()
+                for other, edge in self.neighbors(node):
+                    votes[labels[other]] += edge.weight
+                if votes:
+                    winner = min(votes, key=lambda label: (-votes[label], label))
+                    if winner != labels[node]:
+                        labels[node] = winner
+                        changed = True
             if not changed:
                 break
-
-        communities: dict[int, list[str]] = defaultdict(list)
-        for cid, lbl in labels.items():
-            communities[lbl].append(self.nodes[cid]["label"])
-        return {
-            idx: sorted(members)
-            for idx, (_, members) in enumerate(sorted(communities.items()))
-        }
-
-    def to_dict(self) -> dict[str, Any]:
-        return {
-            "nodes": [
-                {"id": cid, "label": info["label"], "chunks": sorted(info["chunks"])}
-                for cid, info in sorted(self.nodes.items())
-            ],
-            "edges": [
-                {
-                    "source": e.source,
-                    "target": e.target,
-                    "relation": e.relation,
-                    "weight": round(e.weight, 2),
-                    "chunks": sorted(e.chunk_ids),
-                }
-                for e in self.edge_index.values()
-            ],
-            "communities": self.detect_communities(),
-        }
+        groups: dict[str, list[str]] = defaultdict(list)
+        for node, label in labels.items():
+            groups[label].append(node)
+        for members in groups.values():
+            members.sort(key=lambda n: (-len(self._touching.get(n, [])), n))
+        return sorted(groups.values(), key=lambda members: (-len(members), members[0]))

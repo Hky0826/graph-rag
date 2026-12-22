@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "graph-rag"
-version = "0.2.0"
-description = "Dependency-free knowledge-graph hybrid search for your docs, with a claim check and a web graph explorer."
+version = "0.3.0"
+description = "Search a folder of docs, see how the things in it relate, and check answers against it. No dependencies."
 readme = "README.md"
 requires-python = ">=3.10"
 license = "MIT"
@@ -22,4 +22,4 @@ pythonpath = ["."]
 packages = ["graph_rag", "graph_rag.static"]
 
 [tool.setuptools.package-data]
-graph_rag = ["static/*.html"]
+"graph_rag.static" = ["*"]

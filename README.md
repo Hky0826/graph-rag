@@ -1,92 +1,123 @@
 # graph-rag
 
-[![CI](https://github.com/Hky0826/graph-rag/actions/workflows/ci.yml/badge.svg)](https://github.com/Hky0826/graph-rag/actions/workflows/ci.yml)
+Point it at a folder of docs. It gives you a search that quotes the source, an index of every named
+thing in there with how they relate, and a way to check whether what an LLM wrote about those docs
+is actually in them.
 
-Search your markdown, text and reStructuredText docs with a knowledge graph, BM25 and vector
-similarity, see **how the things you asked about are connected**, and check an answer against the
-retrieved text. Pure Python, no dependencies, no API key, no model download.
+It runs locally, in plain Python, with nothing else to install: no API key, no vector database, no
+model download. It reads Markdown, reStructuredText and text files.
 
-![The web explorer: a question, the claim check and the knowledge graph](docs/explorer.png)
+![Search results for a question about Flask's documentation, with a map of related names](docs/search.png)
 
-## Quickstart
-
-Needs Python 3.10 or newer.
+## Try it
 
 ```bash
 pip install git+https://github.com/Hky0826/graph-rag
 
-graph-rag demo                                   # built-in example
-graph-rag serve path/to/docs                     # web explorer on http://127.0.0.1:8095
-graph-rag query "How do blueprints work?" path/to/docs
-graph-rag verify "blueprints" @answer.txt path/to/docs   # exit code 1 if a claim is unsupported
+graph-rag serve path/to/docs     # then open http://127.0.0.1:8095
 ```
 
-`serve`, `query` and `verify` use the demo corpus if you give no path.
+Leave out the path to get a small demo. Everything also works from the terminal:
 
-## As a library
+```console
+$ graph-rag query "How does Flask relate to WSGI?" flask/docs -k 1
+Flask uses Werkzeug (design.rst:83).  Werkzeug implements WSGI (installation.rst:14).
+...
+
+$ graph-rag verify "Flask uses Werkzeug. Flask uses Mustache." flask/docs
+ok    Flask uses Werkzeug.
+no    Flask uses Mustache.
+      Mustache does not appear in the source
+```
+
+`verify` exits with 1 when something is unsupported, so you can use it in a script. It also takes
+`@file` or `-` for standard input.
+
+## With a coding assistant
+
+`graph-rag mcp` serves the same three things (search, connections, answer check) over
+[MCP](https://modelcontextprotocol.io). In Claude Code:
+
+```bash
+claude mcp add docs -- graph-rag mcp /absolute/path/to/docs
+```
+
+Other clients want the same command in their config file:
+
+```json
+{ "mcpServers": { "docs": { "command": "graph-rag", "args": ["mcp", "/absolute/path/to/docs"] } } }
+```
+
+## From Python
 
 ```python
-from graph_rag import HybridGraphRetriever, verify_answer_grounding
+from graph_rag import HybridGraphRetriever, check_answer
 
-retriever = HybridGraphRetriever()
-retriever.index_document("gateway", "AuroraRouter uses TokenVault for request signing.")
-retriever.index_document("storage", "TokenVault mitigates ReplayStorm attacks on BillingDB.")
+docs = HybridGraphRetriever()
+docs.index_document("gateway.md", "AuroraRouter uses TokenVault for request signing.")
+docs.index_document("storage.md", "TokenVault mitigates ReplayStorm attacks on BillingDB.")
 
-hits = retriever.search("How does AuroraRouter protect BillingDB?")
-paths = retriever.connections("How does AuroraRouter protect BillingDB?")
+for hit in docs.search("How are requests signed?"):
+    print(hit.doc_id, hit.line, hit.text)
 
-report = verify_answer_grounding("AuroraRouter uses QuantumCache [chunk:gateway#c1].", hits)
-print(report.claims[0].reason)  # Name(s) ['QuantumCache'] not found in evidence
+print(check_answer("AuroraRouter uses QuantumCache.", docs).claims[0].reason)
+# QuantumCache does not appear in the source
 ```
 
-The default vector channel hashes words and character trigrams, so it matches spelling rather than
-meaning. For semantic search, pass your own model:
-`HybridGraphRetriever(embed=model.encode)`.
+Out of the box, search goes by words and spelling. To search by meaning, pass a function that turns
+text into a vector, for example `HybridGraphRetriever(embed=model.encode)` with
+sentence-transformers.
 
-## How it works
+## Checking an answer
 
-1. **Chunking** splits on headings and paragraphs and keeps the section title.
-2. **Graph extraction** finds capitalized names and `Name uses / depends on / mitigates Name`
-   statements, and links names that appear together.
-3. **Retrieval** ranks chunks three ways (vector, Okapi BM25, multi-hop graph walk) and merges them
-   with Reciprocal Rank Fusion. Communities come from label propagation.
-4. **Claim check** tests each sentence of an answer against the retrieved chunks.
+![Three sentences checked against the demo documents, one of them flagged](docs/check.png)
 
-See [ARCHITECTURE.md](ARCHITECTURE.md) for the diagram.
+The check compares words. It notices numbers and names that aren't in the source, citations to
+passages that don't exist, a "not" that came or went, and "A uses B" turned into "B uses A". It can't
+tell that a paraphrase is correct, and it won't catch a false sentence made of the right words. Read
+a flag as "go and look".
 
-## Benchmark
+## How it finds things
 
-20 handwritten questions over 20 short pages about a fictional platform. Half need two or more
-pages. Reproduce with `python benchmarks/run.py`.
+Documents are cut into passages at headings. Three rankings are made: BM25 over the words, cosine
+similarity over vectors, and a walk through a graph of names. They are merged with reciprocal rank
+fusion.
 
-| Recall@5 | one page | several pages | all |
+The graph comes from pattern matching. Capitalized names become nodes, "X uses Y" and about 30
+similar phrases become arrows, and names in the same paragraph get a weaker link. That works well
+for docs about services, libraries and products, and poorly for prose with few proper names. It is
+English only.
+
+Does the graph help search? On real docs, not measurably. These are 36 questions about Flask's docs, scored by whether a
+right page is among the first results:
+
+| | top 1 | top 3 | top 5 |
 |---|---|---|---|
-| dense only | 1.00 | 0.75 | 0.85 |
-| BM25 only | 1.00 | 0.76 | 0.86 |
-| graph only | 0.25 | 0.75 | 0.55 |
-| dense + BM25 | 1.00 | 0.82 | 0.89 |
-| dense + BM25 + graph | 1.00 | 0.85 | 0.91 |
+| keyword (BM25) | 0.75 | 0.89 | 0.92 |
+| hashed vectors | 0.67 | 0.81 | 0.92 |
+| graph | 0.17 | 0.17 | 0.17 |
+| keyword + vectors | 0.81 | 0.97 | 0.97 |
+| all three, equal weight | 0.69 | 0.94 | 0.97 |
+| all three, default weights | 0.81 | 0.97 | 0.97 |
 
-At recall@3 the graph does not help: 0.81 with it and 0.83 without. The corpus is tiny and was
-written for this project, so differences of a few hundredths are noise. The graph's clearest
-benefit is showing the connecting path, not ranking.
+So by default the graph gets a small say in the ranking, and its main job is showing how things
+connect. It does help when the answer is spread over several pages that name each other: on a small
+made-up set of such questions, the share of needed pages in the top 5 goes from 0.89 to 0.97.
 
-## Limits
+The weights were picked using these same questions, so expect somewhat lower numbers on your own
+docs. [`benchmarks/`](benchmarks) has both sets and the script.
 
-- **The claim check is a lexical heuristic, not a fact checker.** It catches citations to chunks that
-  were not retrieved, numbers and names missing from the evidence, flipped negations and reversed
-  `uses / depends on` statements. It misses wrong claims built from the right words, and it can
-  reject correct paraphrases.
-- **Graph extraction is pattern based and English only.** It relies on capitalized names, so it works
-  best on technical docs about named systems. Lowercase concepts are not graph entities.
-- The index lives in memory and is rebuilt on each run.
-- The web server has no authentication. Keep it on `127.0.0.1`.
+## Good to know
 
-## Development
+- The index lives in memory and is rebuilt at each start. Flask's docs (76 files) take under a second.
+- The web page has no login. It listens on 127.0.0.1 unless you change `--host`.
+
+## Working on it
 
 ```bash
 pip install -e . pytest
 pytest
 ```
 
-MIT license.
+The code is MIT licensed. The web page ships with IBM Plex, which is under the
+[SIL Open Font License](graph_rag/static/PLEX-LICENSE.txt).

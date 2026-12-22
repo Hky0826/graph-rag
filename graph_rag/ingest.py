@@ -1,7 +1,12 @@
+"""Splits documents into passages and pulls names and relations out of them."""
 from __future__ import annotations
 
 import re
 from dataclasses import dataclass
+
+from graph_rag.text import prose, split_sentences, strip_markup
+
+CO_OCCURS = "appears with"
 
 
 @dataclass
@@ -10,6 +15,8 @@ class Chunk:
     doc_id: str
     section: str
     text: str
+    line: int = 1
+    title: str = ""
 
 
 @dataclass
@@ -22,138 +29,240 @@ class Triple:
 
 _WORD = r"[A-Z][A-Za-z0-9_]*(?:-[A-Za-z0-9_]+)*"
 _NAME = rf"{_WORD}(?:[ \t]+{_WORD}){{0,2}}"
-_UNDERLINE = re.compile(r"([=\-~^*+#])\1{2,}")
 
-_VERBS: list[tuple[str, str]] = [
-    ("USES", r"uses|leverages|implements|employs|applies"),
-    ("AFFECTS", r"causes|triggers|leads to|produces|prevents|mitigates|reduces|protects"),
-    ("DEPENDS_ON", r"connects to|depends on|calls|routes to|stores in|runs on|backs|writes to|reads from"),
-    ("IS_A", r"is an|is a|is the|is|are"),
+_VERBS = {
+    "use": r"uses|leverages|implements|employs|applies|wraps|extends|supports|provides|integrates with",
+    "affect": r"causes|triggers|leads to|produces|prevents|mitigates|reduces|protects|replaces",
+    "depend": r"connects to|depends on|requires|calls|routes to|stores in|runs on|is built on|"
+    r"is based on|backs|writes to|reads from",
+    "is": r"is an|is a|is the|is|are",
+}
+RELATION_KIND = {verb: kind for kind, verbs in _VERBS.items() for verb in verbs.split("|")}
+_RELATIONS = [
+    re.compile(
+        rf"\b({_NAME})[ \t]+(?:also[ \t]+)?({verbs})\b[ \t]+(?:(?:a|an|the)[ \t]+)?({_NAME})\b"
+        # "Flask is a WSGI framework" must not become "Flask is a WSGI".
+        + (r"(?=\s*(?:[.,;:)]|$))" if kind == "is" else "")
+    )
+    for kind, verbs in _VERBS.items()
 ]
-_RELATION_PATTERNS: list[tuple[re.Pattern[str], str]] = [
-    (re.compile(rf"\b({_NAME})[ \t]+({verbs})\b[ \t]+(?:(?:a|an|the)[ \t]+)?({_NAME})\b"), rel)
-    for rel, verbs in _VERBS
-]
-
-_VERB_FOLLOWS = re.compile(rf"[ \t]+(?:{'|'.join(verbs for _, verbs in _VERBS)})\b")
+_VERB_FOLLOWS = re.compile(rf"[ \t]+(?:{'|'.join(_VERBS.values())})\b")
 
 # Capitalized words that open sentences or headings but do not name anything.
-_STOP_ENTITIES = frozenset(
-    """a after all also although an and another any are as at be because before both but by can
-    consider default do does each either every example first for from given has have he here how
-    however if in into is it its last let like many may more most must new next no not note now of
-    on once one only optional or other our over page result results return returns see set she
-    should since so some such than that the their them then there these they this those through
-    to two under unless until up use used using we what when where whether which while who why
-    will with without yes you your""".split()
+_NOT_NAMES = frozenset(
+    """a added after all also although an and false none true another any are as at be because before both
+    but by can changed consider default do does each either every example first for from given has have he
+    here how however i if in into is it its last let like many may more most must new next no not
+    note now of on once one only optional or other our over page removed result results return returns see
+    set she should since so some such than that the their them then there these they this those
+    through to two under unless until up use used using we what when where whether which while who
+    why will with without yes you your""".split()
+)
+
+_RULE = re.compile(r"([=\-~^*+#\"'.])\1{2,}")
+_LIST_ITEM = re.compile(r"(?:[-*+]|\d+[.)])\s")
+_CODE_DIRECTIVE = re.compile(r"\.\. (?:code-block|sourcecode|code)::")
+_SKIPPED_DIRECTIVE = re.compile(
+    r"\.\. (?:toctree|image|figure|module|currentmodule|auto\w+|include|_[^:]*:|\|)"
 )
 
 
-def clean_markdown(line: str) -> str:
-    """Removes inline markdown and reStructuredText syntax so that it does not hide entity names."""
-    line = re.sub(r":[a-z:]+:`~?([^`<]+?)(?:\s*<[^>]*>)?`", r"\1", line)
-    line = re.sub(r"`([^`<]+?)\s*<[^>]*>`__?", r"\1", line)
-    line = re.sub(r"`([^`]+)`__?|(?<=[A-Za-z0-9])__?(?![A-Za-z0-9_])", r"\1", line)
-    line = re.sub(r"!\[[^\]]*\]\([^)]*\)", "", line)
-    line = re.sub(r"\[([^\]]+)\]\([^)]*\)", r"\1", line)
-    return re.sub(r"\*\*|__(?=\S)|(?<=\S)__|`", "", line).strip()
+@dataclass
+class _Block:
+    text: str
+    line: int
+    section: str
+    is_code: bool = False
 
 
-def split_sentences(text: str) -> list[str]:
-    return [s.strip() for s in re.split(r"(?<=[.!?])\s+|\n+", text) if s.strip()]
+def _indent(line: str) -> int:
+    return len(line) - len(line.lstrip())
 
 
-def _wrap(line: str, max_chars: int) -> list[str]:
-    """Splits an over-long line on sentence boundaries, then on spaces."""
-    if len(line) <= max_chars:
-        return [line]
-    pieces: list[str] = []
-    for sentence in split_sentences(line):
-        current = ""
-        for word in sentence.split():
-            if current and len(current) + len(word) + 1 > max_chars:
-                pieces.append(current)
-                current = word
+def _blocks(text: str, rst: bool) -> tuple[list[_Block], str]:
+    """Reads a document into paragraphs and code blocks. Returns them with the document title."""
+    lines = text.expandtabs(4).splitlines()
+    blocks: list[_Block] = []
+    section, title = "", ""
+    paragraph: list[str] = []
+    start = 0
+    i = 0
+
+    def end_paragraph() -> None:
+        if paragraph:
+            cleaned = strip_markup("\n".join(paragraph))
+            if cleaned:
+                blocks.append(_Block(cleaned, start + 1, section))
+            paragraph.clear()
+
+    def add_code(body: list[str], line: int) -> None:
+        while body and not body[0].strip():
+            body.pop(0)
+            line += 1
+        while body and not body[-1].strip():
+            body.pop()
+        if body:
+            margin = min(_indent(b) for b in body if b.strip())
+            blocks.append(_Block("\n".join(b[margin:].rstrip() for b in body), line, section, True))
+
+    def indented_after(index: int, margin: int) -> int:
+        """Index of the first line after `index` that is not blank and not indented past margin."""
+        while index < len(lines) and (not lines[index].strip() or _indent(lines[index]) > margin):
+            index += 1
+        return index
+
+    if lines and lines[0].strip() == "---" and "---" in (x.strip() for x in lines[1:40]):
+        i = next(n for n in range(1, len(lines)) if lines[n].strip() == "---") + 1  # front matter
+
+    while i < len(lines):
+        raw = lines[i]
+        line = raw.strip()
+
+        fence = re.match(r"(`{3,}|~{3,})", line)
+        if fence and not rst:
+            end_paragraph()
+            close = i + 1
+            while close < len(lines) and not lines[close].strip().startswith(fence.group(1)):
+                close += 1
+            add_code(lines[i + 1 : close], i + 2)
+            i = close + 1
+            continue
+
+        if rst and line.startswith(".."):
+            end_paragraph()
+            end = indented_after(i + 1, _indent(raw))
+            if _CODE_DIRECTIVE.match(line):
+                body = i + 1
+                while body < end and re.match(r"\s*:[\w-]+:", lines[body]):
+                    body += 1
+                add_code(lines[body:end], body + 1)
+                i = end
+            elif _SKIPPED_DIRECTIVE.match(line) or "::" not in line:
+                i = end
             else:
-                current = f"{current} {word}".strip()
-        pieces.append(current)
-    merged: list[str] = []
-    for piece in pieces:
-        if merged and len(merged[-1]) + len(piece) + 1 <= max_chars:
-            merged[-1] = f"{merged[-1]} {piece}"
+                i += 1  # note, warning and similar: the indented body is ordinary prose
+            continue
+
+        if not line:
+            end_paragraph()
+            i += 1
+            continue
+
+        heading = None if rst else re.match(r"#{1,6}\s+(.*?)\s*#*$", line)
+        following = lines[i + 1].strip() if i + 1 < len(lines) else ""
+        underlined = (
+            not paragraph
+            and not _LIST_ITEM.match(line)
+            and not _RULE.fullmatch(line)
+            and _RULE.fullmatch(following)
+            and len(following) >= len(line)
+            and (rst or following[0] in "=-")
+        )
+        if heading or underlined:
+            end_paragraph()
+            section = strip_markup(heading.group(1) if heading else line)
+            title = title or section
+            i += 1 if heading else 2
+            continue
+        if _RULE.fullmatch(line) or re.fullmatch(r"\|?[\s:|-]+\|?", line):
+            end_paragraph()
+            i += 1
+            continue
+
+        if not paragraph:
+            start = i
+        if paragraph and not _LIST_ITEM.match(line) and not line.startswith("|"):
+            paragraph[-1] += " " + line
         else:
-            merged.append(piece)
-    return merged
+            paragraph.append(line.strip("|").strip() if line.startswith("|") else line)
+
+        if rst and line.endswith("::") and not following:
+            paragraph[-1] = paragraph[-1][:-1]
+            end_paragraph()
+            end = indented_after(i + 1, _indent(raw))
+            add_code(lines[i + 1 : end], i + 2)
+            i = end
+            continue
+        i += 1
+    end_paragraph()
+    return blocks, title
 
 
-def chunk_document(doc_id: str, text: str, max_chars: int = 420) -> list[Chunk]:
-    """Markdown-aware chunker: splits on headings and blank lines, keeps the section title.
+def _pack(units: list[str], limit: int, joiner: str) -> list[str]:
+    pieces = [units[0]]
+    for unit in units[1:]:
+        if len(pieces[-1]) + len(joiner) + len(unit) <= limit:
+            pieces[-1] += joiner + unit
+        else:
+            pieces.append(unit)
+    return pieces
 
-    List items and table rows stay on their own lines so that two unrelated items are never
-    read as one sentence. Fenced code blocks are skipped.
+
+def _split_text(text: str, limit: int) -> list[str]:
+    """Cuts text that is too long for one passage: at line ends, else sentence ends, else spaces."""
+    if len(text) <= limit:
+        return [text]
+    lines = text.split("\n")
+    if len(lines) > 1:
+        return _pack([piece for line in lines for piece in _split_text(line, limit)], limit, "\n")
+    sentences = re.split(r"(?<=[.!?])\s+", text)
+    if len(sentences) > 1:
+        return _pack([piece for s in sentences for piece in _split_text(s, limit)], limit, " ")
+    cut = text.rfind(" ", 1, limit)
+    cut = cut if cut > 0 else limit
+    return [text[:cut], *_split_text(text[cut:].lstrip(), limit)]
+
+
+def chunk_document(doc_id: str, text: str, max_chars: int = 700) -> list[Chunk]:
+    """Splits a Markdown, reStructuredText or plain text document into passages.
+
+    A passage never crosses a heading. Code keeps its line breaks and is fenced with ``` so that
+    readers of the chunk can tell it from prose.
     """
+    blocks, title = _blocks(text, rst=doc_id.lower().endswith(".rst"))
     chunks: list[Chunk] = []
-    section = "root"
-    buffer = ""
-    in_fence = False
+    parts: list[str] = []
+    line, section = 1, ""
 
     def flush() -> None:
-        nonlocal buffer
-        if buffer:
-            chunks.append(Chunk(f"{doc_id}#c{len(chunks) + 1}", doc_id, section, buffer))
-        buffer = ""
+        if parts:
+            number = len(chunks) + 1
+            body = "\n\n".join(parts)
+            chunks.append(Chunk(f"{doc_id}#c{number}", doc_id, section, body, line, title))
+            parts.clear()
 
-    lines = text.splitlines()
-    for number, raw in enumerate(lines):
-        stripped = raw.strip()
-        if stripped.startswith(("```", "~~~")):
-            flush()
-            in_fence = not in_fence
-            continue
-        if in_fence:
-            continue
-        if not stripped or stripped.startswith(".. ") or _UNDERLINE.fullmatch(stripped):
-            flush()
-            continue
-        following = lines[number + 1].strip() if number + 1 < len(lines) else ""
-        if _UNDERLINE.fullmatch(following) and len(following) >= len(stripped):
-            flush()
-            section = clean_markdown(stripped)
-            continue
-        if re.match(r"#{1,6}(\s|$)", stripped):
-            flush()
-            section = clean_markdown(stripped.lstrip("#")) or "root"
-            continue
-        is_block = bool(re.match(r"([-*+]\s|\d+\.\s|\|)", stripped))
-        line = clean_markdown(re.sub(r"^([-*+]|\d+\.)\s+", "", stripped))
-        for piece in _wrap(line, max_chars):
-            if buffer and len(buffer) + len(piece) + 1 > max_chars:
+    for block in blocks:
+        for piece in _split_text(block.text, max_chars):
+            size = sum(len(p) + 2 for p in parts) + len(piece)
+            # Keep a list or example with the sentence that introduces it, even if that runs long.
+            introduced = parts and parts[-1].endswith(":")
+            if block.section != section or size > max_chars * (2 if introduced else 1):
                 flush()
-            if buffer:
-                buffer += ("\n" if is_block else " ") + piece
-            else:
-                buffer = piece
+            if not parts:
+                line, section = block.line, block.section
+            parts.append(f"```\n{piece}\n```" if block.is_code else piece)
     flush()
     return chunks
 
 
 def _trim_name(name: str) -> str:
-    words = name.split()
-    while words and words[0].lower() in _STOP_ENTITIES:
-        words.pop(0)
-    while words and words[-1].lower() in _STOP_ENTITIES:
-        words.pop()
-    return " ".join(words)
+    parts = name.split()
+    while parts and parts[0].lower() in _NOT_NAMES:
+        parts.pop(0)
+    while parts and parts[-1].lower() in _NOT_NAMES:
+        parts.pop()
+    trimmed = " ".join(parts)
+    return trimmed[:-1] if re.fullmatch(r"[A-Z]{2,}s", trimmed) else trimmed  # URLs -> URL
 
 
 def extract_entities(text: str) -> list[str]:
-    """Extracts capitalized names and acronyms (up to three words).
+    """Finds capitalized names and acronyms of up to three words.
 
-    A plain capitalized word that opens a sentence ("Instead", "Check") is only kept when
-    something else shows it is a name: it also appears mid-sentence, or a relation verb follows.
+    A plain capitalized word that opens a sentence ("Instead", "Check") only counts if something
+    else shows it is a name: it also appears mid-sentence, or a relation verb follows it.
     """
     found: list[tuple[str, bool]] = []
-    for sentence in split_sentences(text):
+    for sentence in split_sentences(prose(text)):
         for m in re.finditer(rf"\b{_NAME}\b", sentence):
             name = _trim_name(m.group(0))
             if len(name) < 2:
@@ -169,33 +278,29 @@ def extract_entities(text: str) -> list[str]:
     return list(dict.fromkeys(name for name, _ in found if name in confirmed))
 
 
-def extract_triples(chunk: Chunk) -> list[Triple]:
-    """Extracts (subject, relation, object) triples plus co-occurrence links from a chunk.
-
-    This is pattern matching, not a language model: it finds `Name verb Name` statements.
-    """
-    triples: list[Triple] = []
-    seen: set[tuple[str, str, str]] = set()
-    linked: set[frozenset[str]] = set()
-
-    def add(subject: str, relation: str, obj: str) -> None:
-        key = (subject, relation, obj)
-        if subject.lower() != obj.lower() and key not in seen:
-            seen.add(key)
-            linked.add(frozenset((subject.lower(), obj.lower())))
-            triples.append(Triple(subject, relation, obj, chunk.chunk_id))
-
-    for sentence in split_sentences(chunk.text):
-        for pattern, rel_type in _RELATION_PATTERNS:
+def extract_relations(text: str) -> list[tuple[str, str, str]]:
+    """Finds "Name verb Name" statements, such as ("TokenVault", "mitigates", "ReplayStorm")."""
+    found: dict[tuple[str, str, str], None] = {}
+    for sentence in split_sentences(prose(text)):
+        for pattern in _RELATIONS:
             for m in pattern.finditer(sentence):
                 subject, obj = _trim_name(m.group(1)), _trim_name(m.group(3))
-                if subject and obj:
-                    add(subject, f"{rel_type}:{m.group(2).upper().replace(' ', '_')}", obj)
+                if subject and obj and subject.lower() != obj.lower():
+                    found.setdefault((subject, m.group(2), obj))
+    return list(found)
 
-    entities = extract_entities(chunk.text)
-    for i, first in enumerate(entities):
-        for second in entities[i + 1 : i + 4]:
-            if frozenset((first.lower(), second.lower())) not in linked:
-                add(first, "CO_OCCURS", second)
 
+def extract_triples(chunk: Chunk) -> list[Triple]:
+    """The chunk's stated relations, plus a weak link between names that share a paragraph."""
+    stated = extract_relations(chunk.text)
+    triples = [Triple(s, verb, o, chunk.chunk_id) for s, verb, o in stated]
+    linked = {frozenset((s.lower(), o.lower())) for s, _, o in stated}
+    for paragraph in prose(chunk.text).split("\n\n"):
+        names = extract_entities(paragraph)
+        for i, first in enumerate(names):
+            for second in names[i + 1 : i + 4]:
+                pair = frozenset((first.lower(), second.lower()))
+                if len(pair) == 2 and pair not in linked:
+                    linked.add(pair)
+                    triples.append(Triple(first, CO_OCCURS, second, chunk.chunk_id))
     return triples

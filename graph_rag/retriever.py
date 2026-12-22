@@ -1,3 +1,4 @@
+"""Keyword, vector and graph retrieval, merged into one ranking."""
 from __future__ import annotations
 
 import hashlib
@@ -7,44 +8,32 @@ from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 from typing import Any, Callable, Sequence
 
-from graph_rag.graph import KnowledgeGraph
-from graph_rag.ingest import Chunk, chunk_document, extract_triples
+from graph_rag.graph import GraphEdge, KnowledgeGraph
+from graph_rag.ingest import Chunk, Triple, chunk_document, extract_triples
+from graph_rag.text import prose, stem, tokenize
+
+RRF_K = 60
+_WORD = re.compile(r"(?<![\w./-])[A-Za-z][a-z]+(?![\w/(-]|\.\w)")  # not parts of foo.bar or foo/bar
 
 
-_STOPWORDS = frozenset(
-    """a an and are as at be by can do does for from how in is it its of on or that the these this
-    those to was what when where which who why will with""".split()
-)
+def hash_embed(text: str, dim: int = 256) -> list[float]:
+    """A stand-in for a real embedding: hashed words and character trigrams.
 
-
-def _tokenize(text: str) -> list[str]:
-    return [
-        t for t in re.findall(r"[a-z0-9_]+(?:-[a-z0-9_]+)*", text.lower())
-        if len(t) > 1 and t not in _STOPWORDS
-    ]
-
-
-def _hash_embed(text: str, dim: int = 128) -> list[float]:
+    It sees that "configure" and "configuration" look alike. It knows nothing about meaning.
+    """
     vec = [0.0] * dim
-    norm = text.lower().strip()
-    for tok in _tokenize(norm):
-        h = int(hashlib.blake2b(tok.encode("utf-8"), digest_size=8).hexdigest(), 16)
-        vec[h % dim] += 2.0 if ((h >> 63) & 1) == 0 else -2.0
-    for i in range(max(0, len(norm) - 2)):
-        tri = norm[i : i + 3]
-        h = int(hashlib.blake2b(tri.encode("utf-8"), digest_size=8).hexdigest(), 16)
-        vec[h % dim] += 1.0 if ((h >> 63) & 1) == 0 else -1.0
-    mag = math.sqrt(sum(v * v for v in vec))
-    return [v / mag for v in vec] if mag > 1e-12 else vec
+    features = [(word, 2.0) for word in tokenize(text)]
+    lowered = " ".join(text.lower().split())
+    features += [(lowered[i : i + 3], 1.0) for i in range(len(lowered) - 2)]
+    for feature, weight in features:
+        h = int.from_bytes(hashlib.blake2b(feature.encode(), digest_size=8).digest(), "big")
+        vec[h % dim] += weight if h >> 63 else -weight
+    return vec
 
 
 def _normalize(vec: Sequence[float]) -> list[float]:
-    mag = math.sqrt(sum(v * v for v in vec))
-    return [v / mag for v in vec] if mag > 1e-12 else list(vec)
-
-
-def _cosine(a: list[float], b: list[float]) -> float:
-    return sum(x * y for x, y in zip(a, b))
+    length = math.sqrt(sum(v * v for v in vec))
+    return [v / length for v in vec] if length > 1e-12 else list(vec)
 
 
 @dataclass
@@ -53,45 +42,41 @@ class RetrievalHit:
     doc_id: str
     section: str
     text: str
-    rrf_score: float
-    channels: list[str] = field(default_factory=list)
-    graph_path: list[str] = field(default_factory=list)
-
-    def to_dict(self) -> dict[str, Any]:
-        return {
-            "chunk_id": self.chunk_id,
-            "doc_id": self.doc_id,
-            "section": self.section,
-            "text": self.text,
-            "rrf_score": round(self.rrf_score, 5),
-            "channels": self.channels,
-            "graph_path": self.graph_path,
-        }
+    score: float
+    line: int = 1
+    title: str = ""
+    ranks: dict[str, int] = field(default_factory=dict)  # channel -> position in that ranking
+    path: list[GraphEdge] = field(default_factory=list)  # how the graph got here from the query
 
 
 class HybridGraphRetriever:
-    """3-way hybrid retriever: vector similarity + Okapi BM25 + knowledge graph, fused with RRF.
+    """Indexes documents in memory and searches them.
 
-    The default vector channel is a hashed word and character-trigram vector. It matches similar
-    spelling, not meaning. Pass `embed` (text -> list of floats) to use a semantic model.
+    Pass `embed` (text -> vector) to use a real embedding model for the vector channel.
     """
 
     def __init__(
         self,
+        embed: Callable[[str], Sequence[float]] | None = None,
+        weights: dict[str, float] | None = None,
         k1: float = 1.2,
         b: float = 0.75,
-        embed: Callable[[str], Sequence[float]] | None = None,
     ) -> None:
-        self.embed = embed or _hash_embed
-        self.doc_ids: set[str] = set()
-        self.k1 = k1
-        self.b = b
+        self.k1, self.b = k1, b
+        self.embed = embed or hash_embed
+        # Below this, two hashed vectors are only alike by accident.
+        self.min_similarity = 0.0 if embed else 0.25
+        # The hashed vectors and the graph break ties more than they rank. See benchmarks/.
+        self.weights = weights or {"keyword": 1.0, "vector": 1.0 if embed else 0.3, "graph": 0.1}
         self.chunks: dict[str, Chunk] = {}
-        self.embeddings: dict[str, list[float]] = {}
-        self.doc_tokens: dict[str, Counter[str]] = {}
-        self.doc_lens: dict[str, int] = {}
-        self.postings: dict[str, set[str]] = defaultdict(set)
-        self.graph = KnowledgeGraph()
+        self.doc_ids: set[str] = set()
+        self._vectors: dict[str, list[float]] = {}
+        self._counts: dict[str, Counter[str]] = {}
+        self._postings: dict[str, set[str]] = defaultdict(set)
+        self._triples: list[Triple] = []
+        self._lower: Counter[str] = Counter()
+        self._capitalized: Counter[str] = Counter()
+        self._graph: KnowledgeGraph | None = None
 
     def index_document(self, doc_id: str, text: str) -> list[Chunk]:
         if doc_id in self.doc_ids:
@@ -99,108 +84,101 @@ class HybridGraphRetriever:
         self.doc_ids.add(doc_id)
         chunks = chunk_document(doc_id, text)
         for chunk in chunks:
+            # Headings are searchable too: questions tend to use their words.
+            searchable = f"{chunk.title} {chunk.section} {chunk.text}"
             self.chunks[chunk.chunk_id] = chunk
-            self.embeddings[chunk.chunk_id] = _normalize(self.embed(f"{chunk.section}. {chunk.text}"))
-            # The section title is indexed too, since questions often use its words.
-            toks = _tokenize(chunk.text if chunk.section == "root" else f"{chunk.section} {chunk.text}")
-            self.doc_tokens[chunk.chunk_id] = Counter(toks)
-            self.doc_lens[chunk.chunk_id] = len(toks)
-            for t in set(toks):
-                self.postings[t].add(chunk.chunk_id)
-
-            for triple in extract_triples(chunk):
-                self.graph.add_triple(triple)
+            self._vectors[chunk.chunk_id] = _normalize(self.embed(searchable))
+            self._counts[chunk.chunk_id] = Counter(tokenize(searchable))
+            for token in self._counts[chunk.chunk_id]:
+                self._postings[token].add(chunk.chunk_id)
+            self._triples += extract_triples(chunk)
+            for word in _WORD.findall(prose(chunk.text)):
+                (self._lower if word[0].islower() else self._capitalized)[stem(word.lower())] += 1
+        self._graph = None
         return chunks
 
-    def _search_dense(self, query: str, k: int) -> list[tuple[str, float]]:
-        qv = _normalize(self.embed(query))
-        scored = [(cid, _cosine(qv, vec)) for cid, vec in self.embeddings.items()]
-        scored.sort(key=lambda x: (-x[1], x[0]))
-        return scored[:k]
+    @property
+    def graph(self) -> KnowledgeGraph:
+        """Built on first use, because telling names from ordinary words needs the whole corpus."""
+        if self._graph is None:
+            self._graph = KnowledgeGraph()
+            for triple in self._triples:
+                if not (self._is_ordinary(triple.subject) or self._is_ordinary(triple.obj)):
+                    self._graph.add_triple(triple)
+        return self._graph
 
-    def _search_bm25(self, query: str, k: int) -> list[tuple[str, float]]:
-        n_docs = len(self.chunks)
-        if n_docs == 0:
-            return []
-        avg_dl = max(1.0, sum(self.doc_lens.values()) / n_docs)
+    def _is_ordinary(self, name: str) -> bool:
+        """True for a word like "Request" that the documents mostly write in lower case."""
+        word = stem(name.lower())
+        return bool(re.fullmatch(r"[A-Z][a-z]+", name)) and self._lower[word] > self._capitalized[word]
+
+    def _rank_vector(self, query: str) -> list[str]:
+        vector = _normalize(self.embed(query))
+        scored = [(sum(x * y for x, y in zip(vector, v)), cid) for cid, v in self._vectors.items()]
+        return [cid for score, cid in sorted(scored, key=lambda x: (-x[0], x[1])) if score > self.min_similarity]
+
+    def _rank_keyword(self, query: str) -> list[str]:
+        """Okapi BM25."""
+        lengths = {cid: counts.total() for cid, counts in self._counts.items()}
+        average = sum(lengths.values()) / max(1, len(lengths))
         scores: dict[str, float] = defaultdict(float)
-        for term in _tokenize(query):
-            cids = self.postings.get(term)
-            if not cids:
-                continue
-            df = len(cids)
-            idf = math.log((n_docs - df + 0.5) / (df + 0.5) + 1.0)
-            for cid in cids:
-                tf = self.doc_tokens[cid][term]
-                dl = self.doc_lens[cid]
-                norm = self.k1 * (1.0 - self.b + self.b * (dl / avg_dl))
-                scores[cid] += idf * ((tf * (self.k1 + 1.0)) / (tf + norm))
-        ranked = sorted(scores.items(), key=lambda x: (-x[1], x[0]))
-        return ranked[:k]
-
-    def connections(self, query: str, max_paths: int = 3) -> list[list[str]]:
-        """Graph paths that link the entities named in the query to each other."""
-        seeds = self.graph.match_seed_entities(query)
-        paths = [
-            path
-            for i, a in enumerate(seeds)
-            for b in seeds[i + 1 :]
-            if (path := self.graph.find_path(a, b))
-        ]
-        return paths[:max_paths]
+        for token in tokenize(query):
+            matching = self._postings.get(token, set())
+            idf = math.log(1 + (len(self.chunks) - len(matching) + 0.5) / (len(matching) + 0.5))
+            for cid in matching:
+                tf = self._counts[cid][token]
+                norm = self.k1 * (1 - self.b + self.b * lengths[cid] / average)
+                scores[cid] += idf * tf * (self.k1 + 1) / (tf + norm)
+        return sorted(scores, key=lambda cid: (-scores[cid], cid))
 
     def search(
-        self,
-        query: str,
-        top_k: int = 5,
-        max_hops: int = 2,
-        weights: tuple[float, float, float] = (1.0, 1.0, 1.3),
+        self, query: str, top_k: int = 5, max_hops: int = 2, weights: dict[str, float] | None = None
     ) -> list[RetrievalHit]:
-        """Fuses Dense, BM25, and Multi-Hop Graph rankings using Reciprocal Rank Fusion (k=60)."""
+        """Ranks chunks in each channel, then merges the rankings with Reciprocal Rank Fusion."""
         if top_k <= 0 or not query.strip():
             return []
-        fetch_k = max(top_k * 3, 12)
-        dense_hits = self._search_dense(query, fetch_k)
-        bm25_hits = self._search_bm25(query, fetch_k)
-        seeds = self.graph.match_seed_entities(query)
-        graph_hits = self.graph.traverse_multi_hop(seeds, max_hops=max_hops)[:fetch_k]
+        weights = weights or self.weights
+        depth = max(top_k * 3, 20)
+        walk = self.graph.walk(self.graph.entities_in(query), max_hops=max_hops)[:depth]
+        rankings = {
+            "keyword": self._rank_keyword(query)[:depth],
+            "vector": self._rank_vector(query)[:depth],
+            "graph": [hit.chunk_id for hit in walk],
+        }
+        scores: dict[str, float] = defaultdict(float)
+        ranks: dict[str, dict[str, int]] = defaultdict(dict)
+        for channel, ranking in rankings.items():
+            if weights.get(channel, 0) <= 0:
+                continue
+            for rank, cid in enumerate(ranking, 1):
+                scores[cid] += weights[channel] / (RRF_K + rank)
+                ranks[cid][channel] = rank
 
-        w_dense, w_bm25, w_graph = weights
-        k_rrf = 60.0
-        table: dict[str, dict[str, Any]] = {}
-
-        def add_rank(cid: str, rank: int, w: float, channel: str, path: list[str] | None = None) -> None:
-            if w <= 0:
-                return
-            entry = table.setdefault(cid, {"score": 0.0, "channels": [], "path": []})
-            entry["score"] += w / (k_rrf + rank)
-            if channel not in entry["channels"]:
-                entry["channels"].append(channel)
-            if path and len(path) > len(entry["path"]):
-                entry["path"] = path
-
-        for idx, (cid, sc) in enumerate(dense_hits, 1):
-            if sc > 0.05:
-                add_rank(cid, idx, w_dense, "dense")
-        for idx, (cid, sc) in enumerate(bm25_hits, 1):
-            if sc > 0.0:
-                add_rank(cid, idx, w_bm25, "bm25")
-        for idx, ghit in enumerate(graph_hits, 1):
-            add_rank(ghit.chunk_id, idx, w_graph, "graph", ghit.path)
-
-        results: list[RetrievalHit] = []
-        for cid, info in table.items():
-            ch = self.chunks[cid]
-            results.append(
+        paths = {hit.chunk_id: hit.path for hit in walk}
+        hits = []
+        for cid in sorted(scores, key=lambda c: (-scores[c], c))[:top_k]:
+            c = self.chunks[cid]
+            hits.append(
                 RetrievalHit(
-                    chunk_id=cid,
-                    doc_id=ch.doc_id,
-                    section=ch.section,
-                    text=ch.text,
-                    rrf_score=info["score"],
-                    channels=info["channels"],
-                    graph_path=info["path"],
+                    cid, c.doc_id, c.section, c.text, scores[cid], c.line, c.title, ranks[cid], paths.get(cid, [])
                 )
             )
-        results.sort(key=lambda r: (-r.rrf_score, r.chunk_id))
-        return results[:top_k]
+        return hits
+
+    def connections(self, query: str, limit: int = 3) -> list[list[GraphEdge]]:
+        """Chains of relations that link the entities named in the query to each other."""
+        named = self.graph.entities_in(query)
+        pairs = [(a, b) for i, a in enumerate(named) for b in named[i + 1 :]]
+        paths = [path for a, b in pairs if (path := self.graph.find_path(a, b))]
+        return sorted(paths, key=len)[:limit]
+
+    def describe(self, edge: GraphEdge) -> dict[str, Any]:
+        """An edge with readable names and the places that support it."""
+        sources = sorted((self.chunks[c].doc_id, self.chunks[c].line) for c in edge.chunk_ids)
+        return {
+            "source": self.graph.label(edge.source),
+            "relation": edge.relation,
+            "target": self.graph.label(edge.target),
+            "stated": edge.stated,
+            "where": [f"{doc}:{line}" for doc, line in sources],
+        }

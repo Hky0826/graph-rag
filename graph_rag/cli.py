@@ -3,133 +3,133 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+from dataclasses import asdict
 from pathlib import Path
 
+from graph_rag import __version__, demo
+from graph_rag.graph import GraphEdge
 from graph_rag.loader import load_paths
+from graph_rag.mcp import McpServer
 from graph_rag.retriever import HybridGraphRetriever
 from graph_rag.server import create_server
-from graph_rag.verifier import verify_answer_grounding
-
-DEMO_DOCS = {
-    "arch-gateway": "# Gateway Security\nAuroraRouter uses TokenVault for request signing.\n"
-    "TokenVault employs ChaCha20 encryption with 256 bit keys.",
-    "arch-storage": "# Storage Layer\nTokenVault mitigates ReplayStorm attacks on BillingDB.\n"
-    "BillingDB stores immutable ledger entries with 99.99% durability.",
-    "arch-ledger": "# Ledger Pipeline\nBillingDB depends on LedgerQueue.\n"
-    "LedgerQueue runs on StreamCore with 3 replicas.",
-    "ops-search": "# Search\nCatalogSearch uses VectorShard. VectorShard runs on StreamCore.",
-    "ops-alerts": "# Alerting\nPagerHub calls SlackRelay. SlackRelay depends on CatalogSearch.",
-}
+from graph_rag.verifier import GroundingReport, check_answer
 
 
-def build_demo_retriever() -> HybridGraphRetriever:
-    r = HybridGraphRetriever()
-    for doc_id, text in DEMO_DOCS.items():
-        r.index_document(doc_id, text)
-    return r
-
-
-def run_demo() -> int:
-    r = build_demo_retriever()
-    comms = r.graph.detect_communities()
-    print(f"Indexed {len(r.chunks)} chunks, {len(r.graph.nodes)} entities, {len(r.graph.edge_index)} edges, {len(comms)} communities")
-
-    query = "How does AuroraRouter protect BillingDB?"
-    hits = r.search(query, top_k=3)
-    print(f"\nQuery: {query}")
-    for path in r.connections(query):
-        print(f"  connection: {' '.join(path)}")
-    for h in hits:
-        print(f"  [{h.chunk_id}] rrf={h.rrf_score:.4f} channels={h.channels}")
-
-    answers = {
-        "Grounded": "AuroraRouter uses TokenVault for request signing [chunk:arch-gateway#c1]. "
-        "TokenVault mitigates ReplayStorm attacks on BillingDB [chunk:arch-storage#c1].",
-        "Hallucinated": "AuroraRouter uses TokenVault for request signing [chunk:arch-gateway#c1]. "
-        "BillingDB achieves 42.5% latency reduction via QuantumCache [chunk:arch-storage#c1].",
-    }
-    for name, answer in answers.items():
-        report = verify_answer_grounding(answer, hits)
-        print(f"\n{name} answer -> score={report.grounding_score:.2f}, hallucinations={report.has_hallucinations}")
-        for c in report.claims:
-            print(f"  - {c.status}: {c.reason}")
-    return 0
-
-
-def _retriever_for(paths: list[str]) -> HybridGraphRetriever:
+def load(paths: list[str]) -> HybridGraphRetriever:
     if not paths:
-        return build_demo_retriever()
-    r = HybridGraphRetriever()
-    count = load_paths(r, paths)
-    if not r.chunks:
-        raise SystemExit(f"no text found in {paths} ({count} files)")
+        print("No path given, using the demo documents.", file=sys.stderr)
+        return demo.demo_retriever()
+    retriever = HybridGraphRetriever()
+    files = load_paths(retriever, paths)
+    if not retriever.chunks:
+        raise ValueError(f"found no Markdown, reStructuredText or text in {', '.join(paths)}")
     print(
-        f"Indexed {count} files: {len(r.chunks)} chunks, {len(r.graph.nodes)} entities, "
-        f"{len(r.graph.edge_index)} edges",
+        f"Indexed {files} files: {len(retriever.chunks)} passages, {len(retriever.graph.nodes)} names.",
         file=sys.stderr,
     )
-    return r
+    return retriever
+
+
+def print_search(retriever: HybridGraphRetriever, question: str, top_k: int) -> bool:
+    paths = retriever.connections(question)
+    for path in paths:
+        print("  ".join(_sentence(retriever, edge) for edge in path))
+    hits = retriever.search(question, top_k=top_k)
+    for hit in hits:
+        body = "\n".join("    " + line for line in hit.text.splitlines())
+        print(f"\n{hit.doc_id}:{hit.line}  {hit.section}\n{body}")
+    return bool(hits)
+
+
+def _sentence(retriever: HybridGraphRetriever, edge: GraphEdge) -> str:
+    d = retriever.describe(edge)
+    return f"{d['source']} {d['relation']} {d['target']} ({d['where'][0]})."
+
+
+def print_report(report: GroundingReport) -> None:
+    signs = {"SUPPORTED": "ok  ", "WEAKLY_SUPPORTED": "weak", "UNSUPPORTED": "no  "}
+    for claim in report.claims:
+        print(f"{signs[claim.status]}  {claim.sentence}")
+        if claim.reason:
+            print(f"      {claim.reason}")
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(prog="graph-rag", description="Knowledge-graph hybrid retrieval over your documents.")
-    sub = parser.add_subparsers(dest="cmd", required=True)
-    sub.add_parser("demo", help="run the built-in example")
+    parser = argparse.ArgumentParser(prog="graph-rag", description="Search your documentation locally.")
+    parser.add_argument("--version", action="version", version=__version__)
+    commands = parser.add_subparsers(dest="command", required=True)
+    paths_help = "files or folders to index (default: a small demo)"
 
-    p_query = sub.add_parser("query", help="search files or folders")
-    p_query.add_argument("question")
-    p_query.add_argument("paths", nargs="*", help="markdown/text files or folders (default: demo corpus)")
-    p_query.add_argument("-k", "--top-k", type=int, default=5)
-    p_query.add_argument("--json", action="store_true", help="machine-readable output")
+    commands.add_parser("demo", help="run one search and one answer check on the demo documents")
 
-    p_verify = sub.add_parser("verify", help="check an answer against retrieved evidence")
-    p_verify.add_argument("question")
-    p_verify.add_argument("answer", help="answer text, or @file to read it from a file")
-    p_verify.add_argument("paths", nargs="*")
-    p_verify.add_argument("-k", "--top-k", type=int, default=5)
+    p = commands.add_parser("serve", help="open the web explorer")
+    p.add_argument("paths", nargs="*", help=paths_help)
+    p.add_argument("--host", default="127.0.0.1")
+    p.add_argument("--port", type=int, default=8095)
 
-    p_srv = sub.add_parser("serve", help="start the web explorer")
-    p_srv.add_argument("paths", nargs="*")
-    p_srv.add_argument("--host", default="127.0.0.1")
-    p_srv.add_argument("--port", type=int, default=8095)
+    p = commands.add_parser("query", help="search from the terminal")
+    p.add_argument("question")
+    p.add_argument("paths", nargs="*", help=paths_help)
+    p.add_argument("-k", "--top-k", type=int, default=5)
+    p.add_argument("--json", action="store_true")
+
+    p = commands.add_parser("verify", help="check an answer; exits with 1 if a claim is unsupported")
+    p.add_argument("answer", help="the answer, @file to read a file, or - for standard input")
+    p.add_argument("paths", nargs="*", help=paths_help)
+    p.add_argument("--json", action="store_true")
+
+    p = commands.add_parser("mcp", help="serve the documents to a coding assistant over MCP (stdio)")
+    p.add_argument("paths", nargs="*", help=paths_help)
 
     args = parser.parse_args(argv)
-    if args.cmd == "demo":
-        return run_demo()
-
     try:
-        r = _retriever_for(args.paths)
-    except (FileNotFoundError, ValueError) as exc:
-        parser.error(str(exc))
+        retriever = demo.demo_retriever() if args.command == "demo" else load(args.paths)
+        if args.command == "verify":
+            answer = args.answer
+            if answer == "-":
+                answer = sys.stdin.read()
+            elif answer.startswith("@"):
+                answer = Path(answer[1:]).read_text(encoding="utf-8")
+    except (OSError, ValueError) as error:
+        parser.error(str(error))
 
-    if args.cmd == "query":
-        hits = r.search(args.question, top_k=args.top_k)
-        paths = r.connections(args.question)
+    if args.command == "demo":
+        print(demo.QUESTION)
+        print_search(retriever, demo.QUESTION, top_k=2)
+        print("\nChecking an answer whose second sentence is made up:\n")
+        print_report(check_answer(demo.ANSWER, retriever))
+        return 0
+
+    if args.command == "query":
         if args.json:
-            print(json.dumps({"connections": paths, "hits": [h.to_dict() for h in hits]}, indent=2))
-            return 0
-        for path in paths:
-            print(f"connection: {' '.join(path)}")
-        for h in hits:
-            print(f"\n[{h.chunk_id}] {h.section} ({'+'.join(h.channels)})\n{h.text}")
-        return 0 if hits else 1
+            hits = [{**asdict(h), "path": [retriever.describe(e) for e in h.path]} for h in
+                    retriever.search(args.question, top_k=args.top_k)]
+            paths = [[retriever.describe(e) for e in path] for path in retriever.connections(args.question)]
+            print(json.dumps({"connections": paths, "hits": hits}, indent=2))
+            return 0 if hits else 1
+        return 0 if print_search(retriever, args.question, args.top_k) else 1
 
-    if args.cmd == "verify":
-        answer = args.answer
-        if answer.startswith("@"):
-            answer = Path(answer[1:]).read_text(encoding="utf-8")
-        report = verify_answer_grounding(answer, r.search(args.question, top_k=args.top_k))
-        print(json.dumps(report.to_dict(), indent=2))
-        return 1 if report.has_hallucinations else 0
+    if args.command == "verify":
+        report = check_answer(answer, retriever)
+        if args.json:
+            print(json.dumps(asdict(report), indent=2))
+        else:
+            print_report(report)
+        return 1 if report.has_unsupported else 0
 
-    srv = create_server(r, host=args.host, port=args.port)
-    print(f"graph-rag explorer on http://{args.host}:{srv.server_address[1]}  (Ctrl+C to stop)")
+    if args.command == "mcp":
+        McpServer(retriever, __version__).serve()
+        return 0
+
+    source = ", ".join(args.paths) or "demo"
+    server = create_server(retriever, args.host, args.port, source)
+    print(f"http://{args.host}:{server.server_address[1]}  (Ctrl+C to stop)")
     try:
-        srv.serve_forever()
+        server.serve_forever()
     except KeyboardInterrupt:
         pass
     finally:
-        srv.server_close()
+        server.server_close()
     return 0
 
 
