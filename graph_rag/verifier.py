@@ -1,10 +1,21 @@
+"""Lexical grounding check for generated answers.
+
+This is a fast, dependency-free heuristic, not a fact checker. It catches citations that point to
+nothing, numbers and names that the evidence does not contain, flipped negations and reversed
+relations. It cannot judge paraphrases or reasoning: use an NLI model or an LLM judge for that.
+"""
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from typing import Any
 
+from graph_rag.ingest import Chunk, clean_markdown, extract_entities, extract_triples, split_sentences
 from graph_rag.retriever import RetrievalHit, _tokenize
+
+_CITATION = re.compile(r"\[chunk:\s*([^\]]+?)\s*\]")
+_NUMBER = re.compile(r"(?<![A-Za-z0-9_.])(\d+(?:,\d{3})*(?:\.\d+)?)(\s?%)?")
+_NEGATION = re.compile(r"\b(?:not|no|never|none|cannot|without|neither|nor)\b|n't\b", re.IGNORECASE)
 
 
 @dataclass
@@ -28,117 +39,124 @@ class GroundingReport:
     claims: list[ClaimVerdict]
 
     def to_dict(self) -> dict[str, Any]:
-        return {
-            "grounding_score": round(self.grounding_score, 4),
-            "supported_count": self.supported_count,
-            "weak_count": self.weak_count,
-            "unsupported_count": self.unsupported_count,
-            "has_hallucinations": self.has_hallucinations,
-            "claims": [
-                {
-                    "sentence": c.sentence,
-                    "status": c.status,
-                    "support_score": round(c.support_score, 3),
-                    "cited_chunks": c.cited_chunks,
-                    "best_evidence_chunk": c.best_evidence_chunk,
-                    "missing_numbers": c.missing_numbers,
-                    "reason": c.reason,
-                }
-                for c in self.claims
-            ],
-        }
+        out = asdict(self)
+        out["grounding_score"] = round(self.grounding_score, 4)
+        for claim in out["claims"]:
+            claim["support_score"] = round(claim["support_score"], 3)
+        return out
 
 
-def verify_answer_grounding(
-    answer: str, retrieved_hits: list[RetrievalHit]
-) -> GroundingReport:
-    """
-    Decomposes an answer into sentences, checks [chunk:ID] provenance, numeric fidelity,
-    and lexical/entity entailment against retrieved evidence chunks.
-    """
-    evidence_map = {h.chunk_id: h.text for h in retrieved_hits}
-    sentences = [
-        s.strip()
-        for s in re.split(r"(?<=[.!?])\s+", answer.strip())
-        if s.strip()
+def _numbers(text: str) -> set[str]:
+    found = set()
+    for digits, percent in _NUMBER.findall(text):
+        value = digits.replace(",", "")
+        if "." in value:
+            value = value.rstrip("0").rstrip(".")
+        found.add(value + ("%" if percent else ""))
+    return found
+
+
+def _terms(text: str) -> set[str]:
+    """Tokens with a plural "s" removed, so that "attack" matches "attacks"."""
+    return {t[:-1] if len(t) > 3 and t.endswith("s") and not t.endswith("ss") else t for t in _tokenize(text)}
+
+
+def _relations(text: str) -> set[tuple[str, str, str]]:
+    return {
+        (t.subject.lower(), t.relation.split(":")[0], t.obj.lower())
+        for t in extract_triples(Chunk("claim", "claim", "root", text))
+        if t.relation != "CO_OCCURS" and not t.relation.startswith("IS_A")
+    }
+
+
+def _split_claims(answer: str) -> list[str]:
+    """Splits into sentences, keeping a citation written after the full stop with its sentence."""
+    claims: list[str] = []
+    # LLM answers are often lists: drop the markers so "1." is not read as a numeric claim.
+    lines = [clean_markdown(re.sub(r"^\s*(?:#{1,6}|[-*+]|\d+[.)])\s+", "", line)) for line in answer.splitlines()]
+    for sentence in split_sentences("\n".join(lines)):
+        lead = re.match(rf"(?:{_CITATION.pattern}[\s.,;]*)+", sentence)
+        if lead and claims:
+            claims[-1] += " " + lead.group(0).strip()
+            sentence = sentence[lead.end() :].strip()
+        if sentence:
+            claims.append(sentence)
+    return claims
+
+
+def _check(claim: str, evidence: list[tuple[str, str]]) -> tuple[str, float, str | None, list[str], str]:
+    """Compares one claim with (chunk_id, text) evidence. Returns status, score, chunk, numbers, reason."""
+    if not evidence:
+        return "UNSUPPORTED", 0.0, None, [], "No evidence was retrieved"
+
+    terms = _terms(claim)
+    combined = " ".join(text for _, text in evidence)
+    combined_terms = _terms(combined)
+    score = len(terms & combined_terms) / max(1, len(terms))
+
+    # The single evidence sentence closest to the claim, used for the contradiction checks.
+    sentences = [(cid, s) for cid, text in evidence for s in split_sentences(text)]
+    best_cid, best_sentence = max(sentences, key=lambda item: len(terms & _terms(item[1])))
+
+    missing_numbers = sorted(_numbers(claim) - _numbers(combined))
+    if missing_numbers:
+        reason = f"Numeric claim(s) {missing_numbers} not found in evidence"
+        return "UNSUPPORTED", score * 0.35, best_cid, missing_numbers, reason
+
+    unknown = [name for name in extract_entities(claim) if not _terms(name) <= combined_terms]
+    # A capitalized first word is usually just the start of the sentence.
+    unknown = [n for n in unknown if not (claim.startswith(n) and re.fullmatch(r"[A-Z][a-z]+", n))]
+    if unknown:
+        return "UNSUPPORTED", score * 0.35, best_cid, [], f"Name(s) {unknown} not found in evidence"
+
+    reversed_ = [
+        (s, o)
+        for s, rel, o in _relations(claim)
+        if (o, rel, s) in _relations(combined) and (s, rel, o) not in _relations(combined)
     ]
+    if reversed_:
+        subject, obj = reversed_[0]
+        reason = f"Relation is reversed: evidence says '{obj}' acts on '{subject}'"
+        return "UNSUPPORTED", score * 0.35, best_cid, [], reason
+
+    if score >= 0.45 and bool(_NEGATION.search(claim)) != bool(_NEGATION.search(best_sentence)):
+        reason = f"Negation differs from the closest evidence sentence in {best_cid}"
+        return "UNSUPPORTED", score * 0.35, best_cid, [], reason
+
+    if score >= 0.6:
+        return "SUPPORTED", score, best_cid, [], f"Terms found in {best_cid} (overlap={score:.2f})"
+    if score >= 0.3:
+        return "WEAKLY_SUPPORTED", score, best_cid, [], f"Partial overlap with {best_cid} ({score:.2f})"
+    return "UNSUPPORTED", score, best_cid, [], f"Insufficient evidence overlap ({score:.2f})"
+
+
+def verify_answer_grounding(answer: str, retrieved_hits: list[RetrievalHit]) -> GroundingReport:
+    """Splits an answer into sentence claims and checks each against the retrieved chunks."""
+    evidence_map = {h.chunk_id: h.text for h in retrieved_hits}
 
     claims: list[ClaimVerdict] = []
-    for sent in sentences:
-        cited = re.findall(r"\[chunk:([A-Za-z0-9_#-]+)\]", sent)
-        clean_sent = re.sub(r"\[chunk:[A-Za-z0-9_#-]+\]", "", sent).strip()
-        sent_tokens = set(_tokenize(clean_sent))
-        sent_nums = set(re.findall(r"\b\d+(?:\.\d+)?%?\b", clean_sent))
-
-        # Check invalid citations immediately
-        unknown_cites = [c for c in cited if c not in evidence_map]
-        if unknown_cites:
-            claims.append(
-                ClaimVerdict(
-                    sentence=sent,
-                    status="UNSUPPORTED",
-                    support_score=0.0,
-                    cited_chunks=cited,
-                    best_evidence_chunk=None,
-                    reason=f"Fabricated chunk citation(s): {unknown_cites}",
-                )
-            )
+    for sentence in _split_claims(answer):
+        cited = [c.strip() for group in _CITATION.findall(sentence) for c in group.split(",")]
+        clean = re.sub(r"\s+([.,;!?])", r"\1", _CITATION.sub("", sentence)).strip()
+        if not _terms(clean) and not _numbers(clean):
             continue
 
-        candidate_ids = cited if cited else list(evidence_map.keys())
-        best_cid = None
-        best_score = 0.0
-        best_missing_nums: list[str] = []
-
-        for cid in candidate_ids:
-            ev_text = evidence_map[cid]
-            ev_tokens = set(_tokenize(ev_text))
-            ev_nums = set(re.findall(r"\b\d+(?:\.\d+)?%?\b", ev_text))
-            overlap = len(sent_tokens & ev_tokens) / max(1, len(sent_tokens))
-            missing_nums = sorted(sent_nums - ev_nums)
-            # Penalize fabricated numeric facts not present in the evidence chunk
-            adj_score = overlap * (0.35 if missing_nums else 1.0)
-            if adj_score > best_score:
-                best_score = adj_score
-                best_cid = cid
-                best_missing_nums = missing_nums
-
-        if best_missing_nums:
-            status = "UNSUPPORTED"
-            reason = f"Numeric claim(s) {best_missing_nums} not grounded in evidence"
-        elif best_score >= 0.45:
-            status = "SUPPORTED"
-            reason = f"Entailed by {best_cid} (overlap={best_score:.2f})"
-        elif best_score >= 0.25:
-            status = "WEAKLY_SUPPORTED"
-            reason = f"Partial overlap with {best_cid} ({best_score:.2f})"
+        unknown_cites = [c for c in cited if c not in evidence_map]
+        if unknown_cites:
+            status, score, best, missing = "UNSUPPORTED", 0.0, None, []
+            reason = f"Citation(s) not among the retrieved chunks: {unknown_cites}"
+        elif cited:
+            status, score, best, missing, reason = _check(clean, [(c, evidence_map[c]) for c in cited])
         else:
-            status = "UNSUPPORTED"
-            reason = f"Insufficient evidence overlap ({best_score:.2f})"
+            # Without a citation the claim must be supported by one chunk, not a mix of several.
+            results = [_check(clean, [item]) for item in evidence_map.items()] or [_check(clean, [])]
+            order = {"SUPPORTED": 2, "WEAKLY_SUPPORTED": 1, "UNSUPPORTED": 0}
+            status, score, best, missing, reason = max(results, key=lambda r: (order[r[0]], r[1]))
 
-        claims.append(
-            ClaimVerdict(
-                sentence=sent,
-                status=status,
-                support_score=best_score,
-                cited_chunks=cited,
-                best_evidence_chunk=best_cid,
-                missing_numbers=best_missing_nums,
-                reason=reason,
-            )
-        )
+        claims.append(ClaimVerdict(sentence, status, score, cited, best, missing, reason))
 
-    supported = sum(1 for c in claims if c.status == "SUPPORTED")
-    weak = sum(1 for c in claims if c.status == "WEAKLY_SUPPORTED")
-    unsupported = sum(1 for c in claims if c.status == "UNSUPPORTED")
-    total = max(1, len(claims))
-    score = (supported + 0.5 * weak) / total
-
-    return GroundingReport(
-        grounding_score=score,
-        supported_count=supported,
-        weak_count=weak,
-        unsupported_count=unsupported,
-        has_hallucinations=unsupported > 0,
-        claims=claims,
-    )
+    supported = sum(c.status == "SUPPORTED" for c in claims)
+    weak = sum(c.status == "WEAKLY_SUPPORTED" for c in claims)
+    unsupported = sum(c.status == "UNSUPPORTED" for c in claims)
+    score = (supported + 0.5 * weak) / max(1, len(claims))
+    return GroundingReport(score, supported, weak, unsupported, unsupported > 0, claims)

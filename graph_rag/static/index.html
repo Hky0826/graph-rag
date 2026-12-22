@@ -1,0 +1,204 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>graph-rag explorer</title>
+<style>
+  * { box-sizing: border-box; }
+  body { font: 14px/1.5 ui-sans-serif, system-ui, sans-serif; background:#0b1120; color:#e2e8f0; margin:0; padding:20px; }
+  h1 { margin:0 0 14px; font-size:20px; } h3 { margin:14px 0 6px; font-size:14px; color:#94a3b8; }
+  .row { display:grid; grid-template-columns:minmax(0,1fr) minmax(0,1.2fr); gap:16px; }
+  @media (max-width: 800px) { .row { grid-template-columns:1fr; } }
+  .card { background:#111827; border:1px solid #1f2937; border-radius:10px; padding:14px; }
+  label { display:block; font-size:12px; color:#94a3b8; margin-bottom:2px; }
+  input, textarea { width:100%; background:#0f172a; border:1px solid #334155; color:inherit; font:inherit; padding:8px; border-radius:6px; margin-bottom:8px; }
+  button { background:#38bdf8; color:#082f49; border:0; padding:8px 14px; border-radius:6px; font-weight:700; cursor:pointer; }
+  .hit { border-left:3px solid #38bdf8; padding:8px 10px; margin-top:8px; background:#0f172a; border-radius:4px; font-size:13px; white-space:pre-line; overflow-wrap:anywhere; }
+  .path { color:#fbbf24; font-size:13px; }
+  .muted { color:#94a3b8; }
+  .SUPPORTED { color:#10b981; } .WEAKLY_SUPPORTED { color:#f59e0b; } .UNSUPPORTED { color:#ef4444; }
+  svg { width:100%; height:560px; display:block; touch-action:none; }
+  line { stroke:#334155; } line.typed { stroke:#64748b; } line.cooc { stroke-dasharray:3 3; }
+  line.on { stroke:#fbbf24; stroke-width:3; stroke-dasharray:none; }
+  circle { cursor:grab; stroke:#0b1120; stroke-width:2; } circle.on { stroke:#fbbf24; stroke-width:3; }
+  text { fill:#cbd5e1; font-size:11px; pointer-events:none; } text.rel { fill:#64748b; font-size:9px; }
+</style>
+</head>
+<body>
+<h1>graph-rag explorer</h1>
+<div class="row">
+  <div class="card">
+    <form id="form">
+      <label for="q">Question</label>
+      <input id="q" placeholder="Ask about your documents">
+      <label for="ans">Answer to check (optional, cite chunks as [chunk:ID])</label>
+      <textarea id="ans" rows="3"></textarea>
+      <button>Search and verify</button>
+    </form>
+    <div id="results"></div>
+  </div>
+  <div class="card">
+    <div class="muted" id="stats">Loading graph...</div>
+    <svg id="graph" viewBox="0 0 700 560" role="img" aria-label="Knowledge graph"></svg>
+    <div class="muted">Colors are communities. Dashed lines are co-occurrence. Drag nodes to rearrange.</div>
+  </div>
+</div>
+<script>
+const NS = 'http://www.w3.org/2000/svg';
+const COLORS = ['#38bdf8','#a78bfa','#34d399','#f472b6','#fb923c','#facc15','#60a5fa','#f87171'];
+const MAX_NODES = 150;
+const $ = id => document.getElementById(id);
+let nodes = [], edges = [], byLabel = new Map();
+
+// Document text is untrusted, so everything is added with textContent, never innerHTML.
+function el(parent, tag, text, cls) {
+  const e = document.createElement(tag);
+  if (text !== undefined) e.textContent = text;
+  if (cls) e.className = cls;
+  return parent.appendChild(e);
+}
+function svg(tag, attrs) {
+  const e = document.createElementNS(NS, tag);
+  for (const k in attrs) e.setAttribute(k, attrs[k]);
+  return $('graph').appendChild(e);
+}
+
+function layout() {
+  for (let step = 0; step < 300; step++) {
+    const cool = 1 - step / 300;
+    for (const a of nodes) {
+      a.dx = (350 - a.x) * 0.02; a.dy = (280 - a.y) * 0.025;
+      for (const b of nodes) {
+        if (a === b) continue;
+        const x = a.x - b.x, y = a.y - b.y, d2 = x * x + y * y + 0.01;
+        a.dx += x / d2 * 1600; a.dy += y / d2 * 1600;
+      }
+    }
+    for (const e of edges) {
+      const x = e.b.x - e.a.x, y = e.b.y - e.a.y, d = Math.hypot(x, y) || 1;
+      const f = (d - 90) * 0.03 / d;
+      e.a.dx += x * f; e.a.dy += y * f; e.b.dx -= x * f; e.b.dy -= y * f;
+    }
+    for (const n of nodes) {
+      const d = Math.hypot(n.dx, n.dy) || 1, move = Math.min(d, 14 * cool + 0.5);
+      n.x += n.dx / d * move;
+      n.y += n.dy / d * move;
+    }
+  }
+  // Fit the result into the view, leaving room on the right for labels.
+  const fit = (key, from, to) => {
+    const lo = Math.min(...nodes.map(n => n[key])), hi = Math.max(...nodes.map(n => n[key]));
+    nodes.forEach(n => n[key] = hi > lo ? from + (n[key] - lo) / (hi - lo) * (to - from) : (from + to) / 2);
+  };
+  fit('x', 30, 600); fit('y', 30, 530);
+}
+
+function place() {
+  for (const e of edges) {
+    e.line.setAttribute('x1', e.a.x); e.line.setAttribute('y1', e.a.y);
+    e.line.setAttribute('x2', e.b.x); e.line.setAttribute('y2', e.b.y);
+    if (e.text) { e.text.setAttribute('x', (e.a.x + e.b.x) / 2); e.text.setAttribute('y', (e.a.y + e.b.y) / 2); }
+  }
+  for (const n of nodes) {
+    n.circle.setAttribute('cx', n.x); n.circle.setAttribute('cy', n.y);
+    n.text.setAttribute('x', n.x + 10); n.text.setAttribute('y', n.y + 4);
+  }
+}
+
+async function loadGraph() {
+  const data = await (await fetch('/api/graph')).json();
+  const community = new Map();
+  Object.entries(data.communities).forEach(([i, members]) => members.forEach(m => community.set(m, +i)));
+  const degree = new Map();
+  data.edges.forEach(e => [e.source, e.target].forEach(id => degree.set(id, (degree.get(id) || 0) + 1)));
+  const shown = data.nodes.slice().sort((a, b) => (degree.get(b.id) || 0) - (degree.get(a.id) || 0)).slice(0, MAX_NODES);
+  nodes = shown.map((n, i) => ({ ...n, x: 350 + 200 * Math.cos(i * 2.4) * Math.sqrt(i / shown.length),
+                                 y: 280 + 200 * Math.sin(i * 2.4) * Math.sqrt(i / shown.length) }));
+  const byId = new Map(nodes.map(n => [n.id, n]));
+  byLabel = new Map(nodes.map(n => [n.label, n]));
+  edges = data.edges.filter(e => byId.has(e.source) && byId.has(e.target))
+                    .map(e => ({ ...e, a: byId.get(e.source), b: byId.get(e.target) }));
+  layout();
+  for (const e of edges) {
+    const cooc = e.relation === 'CO_OCCURS';
+    e.line = svg('line', { class: cooc ? 'cooc' : 'typed' });
+    if (!cooc && edges.length < 80) { e.text = svg('text', { class: 'rel' }); e.text.textContent = e.relation.split(':').pop(); }
+  }
+  for (const n of nodes) {
+    n.circle = svg('circle', { r: 7, fill: COLORS[(community.get(n.label) || 0) % COLORS.length] });
+    n.text = svg('text', {}); n.text.textContent = n.label;
+    n.circle.addEventListener('pointerdown', ev => n.circle.setPointerCapture(ev.pointerId));
+    n.circle.addEventListener('pointermove', ev => {
+      if (!n.circle.hasPointerCapture(ev.pointerId)) return;
+      const p = new DOMPoint(ev.clientX, ev.clientY).matrixTransform($('graph').getScreenCTM().inverse());
+      n.x = p.x; n.y = p.y; place();
+    });
+  }
+  place();
+  $('stats').textContent = `${data.nodes.length} entities, ${data.edges.length} relations, ` +
+    `${Object.keys(data.communities).length} communities` +
+    (data.nodes.length > nodes.length ? ` (showing the ${nodes.length} most connected)` : '');
+}
+
+function highlight(paths) {
+  nodes.forEach(n => n.circle.classList.remove('on'));
+  edges.forEach(e => e.line.classList.remove('on'));
+  for (const path of paths) {
+    const chain = path.filter((_, i) => i % 2 === 0).map(label => byLabel.get(label));
+    chain.forEach((n, i) => {
+      if (!n) return;
+      n.circle.classList.add('on');
+      const prev = chain[i - 1];
+      edges.filter(e => (e.a === prev && e.b === n) || (e.a === n && e.b === prev))
+           .forEach(e => e.line.classList.add('on'));
+    });
+  }
+}
+
+async function run(event) {
+  if (event) event.preventDefault();
+  const out = $('results');
+  const r = await fetch('/api/query', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ query: $('q').value, answer: $('ans').value, top_k: 4 })
+  });
+  const d = await r.json();
+  out.replaceChildren();
+  if (!r.ok) { el(out, 'p', d.error, 'UNSUPPORTED'); return; }
+  if (d.verification) {
+    el(out, 'h3', `Grounding score: ${(d.verification.grounding_score * 100).toFixed(0)}%`);
+    for (const c of d.verification.claims) {
+      const box = el(out, 'div', undefined, 'hit');
+      el(box, 'strong', c.status.replace('_', ' '), c.status);
+      el(box, 'span', ' ' + c.sentence + '\n');
+      el(box, 'small', c.reason, 'muted');
+    }
+  }
+  if (d.connections.length) {
+    el(out, 'h3', 'How the entities in your question connect');
+    d.connections.forEach(p => el(out, 'div', p.join(' '), 'path'));
+  }
+  el(out, 'h3', d.hits.length ? 'Retrieved chunks' : 'No matching chunks');
+  for (const h of d.hits) {
+    const box = el(out, 'div', undefined, 'hit');
+    el(box, 'strong', h.chunk_id);
+    el(box, 'span', `  ${h.channels.join(' + ')}\n`, 'muted');
+    if (h.graph_path.length > 1) el(box, 'span', h.graph_path.join(' ') + '\n', 'path');
+    el(box, 'span', h.text);
+  }
+  highlight(d.connections);
+}
+
+$('form').addEventListener('submit', run);
+// The demo corpus gets a worked example with one true and one invented claim.
+loadGraph().then(() => {
+  if (!byLabel.has('AuroraRouter')) return;
+  $('q').value = 'How does AuroraRouter protect BillingDB?';
+  $('ans').value = 'AuroraRouter uses TokenVault for request signing [chunk:arch-gateway#c1]. ' +
+                   'BillingDB achieves 42.5% lower latency via QuantumCache [chunk:arch-storage#c1].';
+  run();
+});
+</script>
+</body>
+</html>
