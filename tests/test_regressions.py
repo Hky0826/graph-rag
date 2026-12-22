@@ -70,3 +70,17 @@ def test_chunker_wraps_long_lines_and_skips_code_fences() -> None:
 def test_duplicate_document_id_is_rejected(retriever: HybridGraphRetriever) -> None:
     with pytest.raises(ValueError):
         retriever.index_document("docs/gateway.md", "Again.")
+
+
+def test_sentence_opening_words_are_not_entities() -> None:
+    from graph_rag import extract_entities
+
+    text = "Instead, call Werkzeug. Check the logs. Flask uses Werkzeug."
+    assert extract_entities(text) == ["Werkzeug", "Flask"]
+
+
+def test_restructuredtext_headings_and_links() -> None:
+    text = "Request Context\n===============\n\nFlask uses `Werkzeug`_ and :class:`Request` objects."
+    [chunk] = chunk_document("d.rst", text)
+    assert chunk.section == "Request Context"
+    assert chunk.text == "Flask uses Werkzeug and Request objects."

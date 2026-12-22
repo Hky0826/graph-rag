@@ -22,6 +22,7 @@ class Triple:
 
 _WORD = r"[A-Z][A-Za-z0-9_]*(?:-[A-Za-z0-9_]+)*"
 _NAME = rf"{_WORD}(?:[ \t]+{_WORD}){{0,2}}"
+_UNDERLINE = re.compile(r"([=\-~^*+#])\1{2,}")
 
 _VERBS: list[tuple[str, str]] = [
     ("USES", r"uses|leverages|implements|employs|applies"),
@@ -33,6 +34,8 @@ _RELATION_PATTERNS: list[tuple[re.Pattern[str], str]] = [
     (re.compile(rf"\b({_NAME})[ \t]+({verbs})\b[ \t]+(?:(?:a|an|the)[ \t]+)?({_NAME})\b"), rel)
     for rel, verbs in _VERBS
 ]
+
+_VERB_FOLLOWS = re.compile(rf"[ \t]+(?:{'|'.join(verbs for _, verbs in _VERBS)})\b")
 
 # Capitalized words that open sentences or headings but do not name anything.
 _STOP_ENTITIES = frozenset(
@@ -47,7 +50,10 @@ _STOP_ENTITIES = frozenset(
 
 
 def clean_markdown(line: str) -> str:
-    """Removes inline markdown syntax so that it does not hide entity names."""
+    """Removes inline markdown and reStructuredText syntax so that it does not hide entity names."""
+    line = re.sub(r":[a-z:]+:`~?([^`<]+?)(?:\s*<[^>]*>)?`", r"\1", line)
+    line = re.sub(r"`([^`<]+?)\s*<[^>]*>`__?", r"\1", line)
+    line = re.sub(r"`([^`]+)`__?|(?<=[A-Za-z0-9])__?(?![A-Za-z0-9_])", r"\1", line)
     line = re.sub(r"!\[[^\]]*\]\([^)]*\)", "", line)
     line = re.sub(r"\[([^\]]+)\]\([^)]*\)", r"\1", line)
     return re.sub(r"\*\*|__(?=\S)|(?<=\S)__|`", "", line).strip()
@@ -97,7 +103,8 @@ def chunk_document(doc_id: str, text: str, max_chars: int = 420) -> list[Chunk]:
             chunks.append(Chunk(f"{doc_id}#c{len(chunks) + 1}", doc_id, section, buffer))
         buffer = ""
 
-    for raw in text.splitlines():
+    lines = text.splitlines()
+    for number, raw in enumerate(lines):
         stripped = raw.strip()
         if stripped.startswith(("```", "~~~")):
             flush()
@@ -105,8 +112,13 @@ def chunk_document(doc_id: str, text: str, max_chars: int = 420) -> list[Chunk]:
             continue
         if in_fence:
             continue
-        if not stripped:
+        if not stripped or stripped.startswith(".. ") or _UNDERLINE.fullmatch(stripped):
             flush()
+            continue
+        following = lines[number + 1].strip() if number + 1 < len(lines) else ""
+        if _UNDERLINE.fullmatch(following) and len(following) >= len(stripped):
+            flush()
+            section = clean_markdown(stripped)
             continue
         if re.match(r"#{1,6}(\s|$)", stripped):
             flush()
@@ -135,14 +147,26 @@ def _trim_name(name: str) -> str:
 
 
 def extract_entities(text: str) -> list[str]:
-    """Extracts capitalized names and acronyms (up to three words)."""
-    seen: dict[str, None] = {}
+    """Extracts capitalized names and acronyms (up to three words).
+
+    A plain capitalized word that opens a sentence ("Instead", "Check") is only kept when
+    something else shows it is a name: it also appears mid-sentence, or a relation verb follows.
+    """
+    found: list[tuple[str, bool]] = []
     for sentence in split_sentences(text):
-        for item in re.findall(rf"\b{_NAME}\b", sentence):
-            name = _trim_name(item)
-            if len(name) >= 2:
-                seen.setdefault(name)
-    return list(seen)
+        for m in re.finditer(rf"\b{_NAME}\b", sentence):
+            name = _trim_name(m.group(0))
+            if len(name) < 2:
+                continue
+            doubtful = (
+                m.start() == 0
+                and name == m.group(0)
+                and re.fullmatch(r"[A-Z][a-z]+", name) is not None
+                and not _VERB_FOLLOWS.match(sentence, m.end())
+            )
+            found.append((name, doubtful))
+    confirmed = {name for name, doubtful in found if not doubtful}
+    return list(dict.fromkeys(name for name, _ in found if name in confirmed))
 
 
 def extract_triples(chunk: Chunk) -> list[Triple]:
