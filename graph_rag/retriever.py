@@ -5,17 +5,22 @@ import math
 import re
 from collections import Counter, defaultdict
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Callable, Sequence
 
 from graph_rag.graph import KnowledgeGraph
 from graph_rag.ingest import Chunk, chunk_document, extract_triples
 
 
+_STOPWORDS = frozenset(
+    """a an and are as at be by can do does for from how in is it its of on or that the these this
+    those to was what when where which who why will with""".split()
+)
+
+
 def _tokenize(text: str) -> list[str]:
-    stop = {"a", "an", "the", "and", "or", "of", "to", "in", "is", "it", "for", "on", "with", "as", "by"}
     return [
-        t for t in re.findall(r"[a-z0-9_-]+", text.lower())
-        if len(t) > 1 and t not in stop
+        t for t in re.findall(r"[a-z0-9_]+(?:-[a-z0-9_]+)*", text.lower())
+        if len(t) > 1 and t not in _STOPWORDS
     ]
 
 
@@ -31,6 +36,11 @@ def _hash_embed(text: str, dim: int = 128) -> list[float]:
         vec[h % dim] += 1.0 if ((h >> 63) & 1) == 0 else -1.0
     mag = math.sqrt(sum(v * v for v in vec))
     return [v / mag for v in vec] if mag > 1e-12 else vec
+
+
+def _normalize(vec: Sequence[float]) -> list[float]:
+    mag = math.sqrt(sum(v * v for v in vec))
+    return [v / mag for v in vec] if mag > 1e-12 else list(vec)
 
 
 def _cosine(a: list[float], b: list[float]) -> float:
@@ -60,9 +70,20 @@ class RetrievalHit:
 
 
 class HybridGraphRetriever:
-    """3-way Hybrid RAG Engine: Dense Vector + Okapi BM25 + Multi-Hop Knowledge Graph fused via RRF."""
+    """3-way hybrid retriever: vector similarity + Okapi BM25 + knowledge graph, fused with RRF.
 
-    def __init__(self, k1: float = 1.2, b: float = 0.75) -> None:
+    The default vector channel is a hashed word and character-trigram vector. It matches similar
+    spelling, not meaning. Pass `embed` (text -> list of floats) to use a semantic model.
+    """
+
+    def __init__(
+        self,
+        k1: float = 1.2,
+        b: float = 0.75,
+        embed: Callable[[str], Sequence[float]] | None = None,
+    ) -> None:
+        self.embed = embed or _hash_embed
+        self.doc_ids: set[str] = set()
         self.k1 = k1
         self.b = b
         self.chunks: dict[str, Chunk] = {}
@@ -73,11 +94,15 @@ class HybridGraphRetriever:
         self.graph = KnowledgeGraph()
 
     def index_document(self, doc_id: str, text: str) -> list[Chunk]:
+        if doc_id in self.doc_ids:
+            raise ValueError(f"document {doc_id!r} is already indexed")
+        self.doc_ids.add(doc_id)
         chunks = chunk_document(doc_id, text)
         for chunk in chunks:
             self.chunks[chunk.chunk_id] = chunk
-            self.embeddings[chunk.chunk_id] = _hash_embed(chunk.text)
-            toks = _tokenize(chunk.text)
+            self.embeddings[chunk.chunk_id] = _normalize(self.embed(f"{chunk.section}. {chunk.text}"))
+            # The section title is indexed too, since questions often use its words.
+            toks = _tokenize(chunk.text if chunk.section == "root" else f"{chunk.section} {chunk.text}")
             self.doc_tokens[chunk.chunk_id] = Counter(toks)
             self.doc_lens[chunk.chunk_id] = len(toks)
             for t in set(toks):
@@ -88,9 +113,9 @@ class HybridGraphRetriever:
         return chunks
 
     def _search_dense(self, query: str, k: int) -> list[tuple[str, float]]:
-        qv = _hash_embed(query)
+        qv = _normalize(self.embed(query))
         scored = [(cid, _cosine(qv, vec)) for cid, vec in self.embeddings.items()]
-        scored.sort(key=lambda x: x[1], reverse=True)
+        scored.sort(key=lambda x: (-x[1], x[0]))
         return scored[:k]
 
     def _search_bm25(self, query: str, k: int) -> list[tuple[str, float]]:
@@ -110,8 +135,19 @@ class HybridGraphRetriever:
                 dl = self.doc_lens[cid]
                 norm = self.k1 * (1.0 - self.b + self.b * (dl / avg_dl))
                 scores[cid] += idf * ((tf * (self.k1 + 1.0)) / (tf + norm))
-        ranked = sorted(scores.items(), key=lambda x: x[1], reverse=True)
+        ranked = sorted(scores.items(), key=lambda x: (-x[1], x[0]))
         return ranked[:k]
+
+    def connections(self, query: str, max_paths: int = 3) -> list[list[str]]:
+        """Graph paths that link the entities named in the query to each other."""
+        seeds = self.graph.match_seed_entities(query)
+        paths = [
+            path
+            for i, a in enumerate(seeds)
+            for b in seeds[i + 1 :]
+            if (path := self.graph.find_path(a, b))
+        ]
+        return paths[:max_paths]
 
     def search(
         self,
@@ -121,6 +157,8 @@ class HybridGraphRetriever:
         weights: tuple[float, float, float] = (1.0, 1.0, 1.3),
     ) -> list[RetrievalHit]:
         """Fuses Dense, BM25, and Multi-Hop Graph rankings using Reciprocal Rank Fusion (k=60)."""
+        if top_k <= 0 or not query.strip():
+            return []
         fetch_k = max(top_k * 3, 12)
         dense_hits = self._search_dense(query, fetch_k)
         bm25_hits = self._search_bm25(query, fetch_k)
@@ -132,6 +170,8 @@ class HybridGraphRetriever:
         table: dict[str, dict[str, Any]] = {}
 
         def add_rank(cid: str, rank: int, w: float, channel: str, path: list[str] | None = None) -> None:
+            if w <= 0:
+                return
             entry = table.setdefault(cid, {"score": 0.0, "channels": [], "path": []})
             entry["score"] += w / (k_rrf + rank)
             if channel not in entry["channels"]:
@@ -162,5 +202,5 @@ class HybridGraphRetriever:
                     graph_path=info["path"],
                 )
             )
-        results.sort(key=lambda r: r.rrf_score, reverse=True)
+        results.sort(key=lambda r: (-r.rrf_score, r.chunk_id))
         return results[:top_k]
