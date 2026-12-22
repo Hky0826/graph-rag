@@ -55,3 +55,17 @@ def test_server_rejects_bad_requests(body: bytes, content_type: str, status: int
     finally:
         srv.shutdown()
         srv.server_close()
+
+
+def test_server_rejects_foreign_host_header() -> None:
+    srv = create_server(build_demo_retriever(), port=0)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        url = f"http://127.0.0.1:{srv.server_address[1]}/api/graph"
+        with pytest.raises(urllib.error.HTTPError) as exc:
+            urllib.request.urlopen(urllib.request.Request(url, headers={"Host": "evil.example"}))
+        assert exc.value.code == 403
+        assert urllib.request.urlopen(url).status == 200
+    finally:
+        srv.shutdown()
+        srv.server_close()

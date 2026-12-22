@@ -1,21 +1,28 @@
-# `graph-rag` Architecture
+# Architecture
 
 ```mermaid
 flowchart TB
-    Docs["Documents"] --> Chunk["Layout-Aware Chunker + Triple Extractor"]
-    Chunk --> Dense["Dense Cosine Embeddings"]
-    Chunk --> BM25["Okapi BM25 Inverted Index"]
-    Chunk --> KG["Knowledge Graph (Entities, Typed Relations, Communities)"]
-    Query["User Query"] --> Dense & BM25 & KG
-    KG -->|Multi-Hop BFS + Path Provenance| RRF["3-Way Reciprocal Rank Fusion (RRF)"]
+    Docs["Markdown / text / rst files"] --> Chunk["Chunker"]
+    Chunk --> Dense["Vector index (hashed by default, pluggable)"]
+    Chunk --> BM25["Okapi BM25 index"]
+    Chunk --> KG["Knowledge graph (entities, typed relations)"]
+    Query["Question"] --> Dense & BM25 & KG
+    KG -->|multi-hop walk| RRF["Reciprocal Rank Fusion (k=60)"]
     Dense --> RRF
     BM25 --> RRF
-    RRF --> Verifier["Sentence-Level Claim Grounding & Numeric Fidelity Verifier"]
-    Verifier --> UI["Interactive Graph & Citation Explorer UI"]
+    KG --> Paths["Paths between the question's entities"]
+    RRF --> Hits["Ranked chunks"]
+    Hits --> Check["Claim check of an answer (optional)"]
 ```
 
-## Design Highlights
+| Module | Role |
+|---|---|
+| `ingest.py` | chunking, entity and relation patterns |
+| `graph.py` | entity matching, multi-hop walk, paths, label-propagation communities |
+| `retriever.py` | the three rankings and their fusion |
+| `verifier.py` | lexical claim check |
+| `loader.py`, `cli.py`, `server.py`, `static/` | files, command line, web explorer |
 
-1. **Multi-Hop Bridge Discovery:** When a query references two entities linked only through an intermediate bridge entity across separate documents, `KnowledgeGraph.traverse_multi_hop()` propagates relevance across typed edges (`USES`, `AFFECTS`, `DEPENDS_ON`) and surfaces the exact reasoning path.
-2. **Label-Propagation Communities:** `detect_communities()` partitions the knowledge graph into thematic entity clusters without external dependencies.
-3. **Sentence-Level Hallucination Verifier:** Splits answers into atomic claims, validates `[chunk:ID]` citations, flags ungrounded numeric claims (e.g., `512` vs `256`), and scores lexical entailment.
+**Graph scoring.** Relevance starts at 1.0 on each entity named in the question and decays by 0.65
+per typed hop (co-occurrence links are a third as strong). Entities reached from several of those
+starting points add up.

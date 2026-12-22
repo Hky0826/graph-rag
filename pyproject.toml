@@ -1,14 +1,14 @@
 [build-system]
-requires = ["setuptools>=68.0"]
+requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "graph-rag"
-version = "0.1.0"
-description = "Knowledge-Graph Hybrid RAG (Multi-Hop Graph + BM25 + Dense RRF), community detection, sentence-level claim grounding verifier, and interactive Graph Explorer UI."
+version = "0.2.0"
+description = "Dependency-free knowledge-graph hybrid search for your docs, with a claim check and a web graph explorer."
 readme = "README.md"
 requires-python = ">=3.10"
-license = {text = "MIT"}
+license = "MIT"
 dependencies = []
 
 [project.scripts]
@@ -19,7 +19,7 @@ testpaths = ["tests"]
 pythonpath = ["."]
 
 [tool.setuptools]
-packages = ["graph_rag"]
+packages = ["graph_rag", "graph_rag.static"]
 
 [tool.setuptools.package-data]
 graph_rag = ["static/*.html"]

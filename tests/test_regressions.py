@@ -84,3 +84,9 @@ def test_restructuredtext_headings_and_links() -> None:
     [chunk] = chunk_document("d.rst", text)
     assert chunk.section == "Request Context"
     assert chunk.text == "Flask uses Werkzeug and Request objects."
+
+
+def test_list_formatted_answers_are_not_read_as_numbers(retriever: HybridGraphRetriever) -> None:
+    answer = "1. **AuroraRouter** uses TokenVault for request signing.\n2. TokenVault mitigates ReplayStorm attacks."
+    report = verify_answer_grounding(answer, retriever.search("AuroraRouter TokenVault"))
+    assert [c.status for c in report.claims] == ["SUPPORTED", "SUPPORTED"]

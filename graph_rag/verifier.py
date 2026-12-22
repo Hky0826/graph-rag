@@ -10,7 +10,7 @@ import re
 from dataclasses import asdict, dataclass, field
 from typing import Any
 
-from graph_rag.ingest import Chunk, extract_entities, extract_triples, split_sentences
+from graph_rag.ingest import Chunk, clean_markdown, extract_entities, extract_triples, split_sentences
 from graph_rag.retriever import RetrievalHit, _tokenize
 
 _CITATION = re.compile(r"\[chunk:\s*([^\]]+?)\s*\]")
@@ -72,7 +72,9 @@ def _relations(text: str) -> set[tuple[str, str, str]]:
 def _split_claims(answer: str) -> list[str]:
     """Splits into sentences, keeping a citation written after the full stop with its sentence."""
     claims: list[str] = []
-    for sentence in split_sentences(answer):
+    # LLM answers are often lists: drop the markers so "1." is not read as a numeric claim.
+    lines = [clean_markdown(re.sub(r"^\s*(?:#{1,6}|[-*+]|\d+[.)])\s+", "", line)) for line in answer.splitlines()]
+    for sentence in split_sentences("\n".join(lines)):
         lead = re.match(rf"(?:{_CITATION.pattern}[\s.,;]*)+", sentence)
         if lead and claims:
             claims[-1] += " " + lead.group(0).strip()

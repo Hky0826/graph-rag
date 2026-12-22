@@ -11,6 +11,7 @@ from graph_rag.verifier import verify_answer_grounding
 
 _UI_PATH = Path(__file__).parent / "static" / "index.html"
 MAX_BODY_BYTES = 1_000_000
+_LOOPBACK = {"127.0.0.1", "localhost", "::1"}
 
 
 def create_server(
@@ -31,7 +32,19 @@ def create_server(
         def _send_json(self, code: int, payload: Any) -> None:
             self._send(code, json.dumps(payload).encode("utf-8"), "application/json")
 
+        def _host_allowed(self) -> bool:
+            # On a loopback server, reject other host names (DNS rebinding could read your docs).
+            if host not in _LOOPBACK:
+                return True
+            name = urlparse(f"//{self.headers.get('Host', '')}").hostname
+            if name in _LOOPBACK:
+                return True
+            self._send_json(403, {"error": "unexpected Host header"})
+            return False
+
         def do_GET(self) -> None:
+            if not self._host_allowed():
+                return
             path = urlparse(self.path).path
             if path == "/":
                 self._send(200, _UI_PATH.read_bytes(), "text/html; charset=utf-8")
@@ -41,6 +54,8 @@ def create_server(
                 self._send_json(404, {"error": "not found"})
 
         def do_POST(self) -> None:
+            if not self._host_allowed():
+                return
             if urlparse(self.path).path != "/api/query":
                 self._send_json(404, {"error": "not found"})
                 return
