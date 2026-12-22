@@ -1,0 +1,22 @@
+[
+  {"question": "How long are baskets kept before they expire?", "relevant": ["cart.md"]},
+  {"question": "How often are Postgres backups taken?", "relevant": ["postgres.md"]},
+  {"question": "What risk score sends an order to manual review?", "relevant": ["fraud.md"]},
+  {"question": "How often do services rotate credentials?", "relevant": ["security.md"]},
+  {"question": "When should the owning team be paged?", "relevant": ["oncall.md"]},
+  {"question": "Who upgrades the streaming cluster?", "relevant": ["kafka.md"]},
+  {"question": "How long does EventBus retain messages?", "relevant": ["eventbus.md"]},
+  {"question": "What sends order emails?", "relevant": ["notify.md"]},
+  {"question": "Which cache tier does CartCache depend on, and does it persist data?", "relevant": ["cart.md", "memcached.md"]},
+  {"question": "What happens to LedgerDB data during a failover of its database?", "relevant": ["ledger.md", "postgres.md"]},
+  {"question": "Which team owns the hardware that VectorShard needs?", "relevant": ["vectorshard.md", "gpupool.md"]},
+  {"question": "Who upgrades the cluster underneath EventBus?", "relevant": ["eventbus.md", "kafka.md"]},
+  {"question": "When is the database behind FeatureStore patched?", "relevant": ["featurestore.md", "rediscluster.md"]},
+  {"question": "How long are backups kept for the store that InventoryService writes to?", "relevant": ["inventory.md", "stockdb.md"]},
+  {"question": "What must be approved before PaymentGateway charges a card?", "relevant": ["payment.md", "fraud.md"]},
+  {"question": "How much notice is needed to add capacity for CatalogSearch similarity queries?", "relevant": ["search.md", "vectorshard.md", "gpupool.md"]},
+  {"question": "Which fleet could affect NotificationHub if it goes down?", "relevant": ["notify.md", "eventbus.md", "kafka.md"]},
+  {"question": "What does CheckoutService call to charge cards, and where does that record money?", "relevant": ["checkout.md", "payment.md", "ledger.md"]},
+  {"question": "Where does the signal data read by FraudScorer live?", "relevant": ["fraud.md", "featurestore.md", "rediscluster.md"]},
+  {"question": "What could slow down approvals in CheckoutService payments?", "relevant": ["checkout.md", "payment.md", "fraud.md"]}
+]

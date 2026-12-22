@@ -18,6 +18,6 @@ jobs:
         with:
           python-version: ${{ matrix.python-version }}
       - run: pip install -e . pytest
-      - run: pytest -v
+      - run: pytest
       - run: graph-rag demo
       - run: python benchmarks/run.py
