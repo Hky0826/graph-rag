@@ -170,6 +170,8 @@ class HybridGraphRetriever:
         table: dict[str, dict[str, Any]] = {}
 
         def add_rank(cid: str, rank: int, w: float, channel: str, path: list[str] | None = None) -> None:
+            if w <= 0:
+                return
             entry = table.setdefault(cid, {"score": 0.0, "channels": [], "path": []})
             entry["score"] += w / (k_rrf + rank)
             if channel not in entry["channels"]:

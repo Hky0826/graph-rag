@@ -17,3 +17,9 @@ graph-rag = "graph_rag.cli:main"
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["."]
+
+[tool.setuptools]
+packages = ["graph_rag"]
+
+[tool.setuptools.package-data]
+graph_rag = ["static/*.html"]
