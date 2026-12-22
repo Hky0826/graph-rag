@@ -16,3 +16,4 @@ graph-rag = "graph_rag.cli:main"
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+pythonpath = ["."]

@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 
 
 @dataclass
@@ -20,123 +20,158 @@ class Triple:
     chunk_id: str
 
 
-_RELATION_PATTERNS: list[tuple[re.Pattern[str], str]] = [
-    (
-        re.compile(
-            r"\b([A-Z][A-Za-z0-9_-]+(?:\s+[A-Z][A-Za-z0-9_-]+){0,2})\s+"
-            r"(uses|leverages|implements|employs|applies)\s+"
-            r"([A-Z][A-Za-z0-9_-]+(?:\s+[A-Za-z0-9_-]+){0,2})\b"
-        ),
-        "USES",
-    ),
-    (
-        re.compile(
-            r"\b([A-Z][A-Za-z0-9_-]+(?:\s+[A-Z][A-Za-z0-9_-]+){0,2})\s+"
-            r"(causes|triggers|leads to|produces|prevents|mitigates|reduces|protects)\s+"
-            r"([A-Z][A-Za-z0-9_-]+(?:\s+[A-Za-z0-9_-]+){0,2})\b"
-        ),
-        "AFFECTS",
-    ),
-    (
-        re.compile(
-            r"\b([A-Z][A-Za-z0-9_-]+(?:\s+[A-Z][A-Za-z0-9_-]+){0,2})\s+"
-            r"(connects to|depends on|calls|routes to|stores in|runs on|backs)\s+"
-            r"([A-Z][A-Za-z0-9_-]+(?:\s+[A-Za-z0-9_-]+){0,2})\b"
-        ),
-        "DEPENDS_ON",
-    ),
-    (
-        re.compile(
-            r"\b([A-Z][A-Za-z0-9_-]+(?:\s+[A-Z][A-Za-z0-9_-]+){0,2})\s+"
-            r"(is|are)\s+(?:a|an|the)?\s*"
-            r"([A-Z][A-Za-z0-9_-]+(?:\s+[A-Za-z0-9_-]+){0,2})\b"
-        ),
-        "IS_A",
-    ),
+_WORD = r"[A-Z][A-Za-z0-9_]*(?:-[A-Za-z0-9_]+)*"
+_NAME = rf"{_WORD}(?:[ \t]+{_WORD}){{0,2}}"
+
+_VERBS: list[tuple[str, str]] = [
+    ("USES", r"uses|leverages|implements|employs|applies"),
+    ("AFFECTS", r"causes|triggers|leads to|produces|prevents|mitigates|reduces|protects"),
+    ("DEPENDS_ON", r"connects to|depends on|calls|routes to|stores in|runs on|backs|writes to|reads from"),
+    ("IS_A", r"is an|is a|is the|is|are"),
 ]
+_RELATION_PATTERNS: list[tuple[re.Pattern[str], str]] = [
+    (re.compile(rf"\b({_NAME})[ \t]+({verbs})\b[ \t]+(?:(?:a|an|the)[ \t]+)?({_NAME})\b"), rel)
+    for rel, verbs in _VERBS
+]
+
+# Capitalized words that open sentences or headings but do not name anything.
+_STOP_ENTITIES = frozenset(
+    """a after all also although an and another any are as at be because before both but by can
+    consider default do does each either every example first for from given has have he here how
+    however if in into is it its last let like many may more most must new next no not note now of
+    on once one only optional or other our over page result results return returns see set she
+    should since so some such than that the their them then there these they this those through
+    to two under unless until up use used using we what when where whether which while who why
+    will with without yes you your""".split()
+)
+
+
+def clean_markdown(line: str) -> str:
+    """Removes inline markdown syntax so that it does not hide entity names."""
+    line = re.sub(r"!\[[^\]]*\]\([^)]*\)", "", line)
+    line = re.sub(r"\[([^\]]+)\]\([^)]*\)", r"\1", line)
+    return re.sub(r"\*\*|__(?=\S)|(?<=\S)__|`", "", line).strip()
+
+
+def split_sentences(text: str) -> list[str]:
+    return [s.strip() for s in re.split(r"(?<=[.!?])\s+|\n+", text) if s.strip()]
+
+
+def _wrap(line: str, max_chars: int) -> list[str]:
+    """Splits an over-long line on sentence boundaries, then on spaces."""
+    if len(line) <= max_chars:
+        return [line]
+    pieces: list[str] = []
+    for sentence in split_sentences(line):
+        current = ""
+        for word in sentence.split():
+            if current and len(current) + len(word) + 1 > max_chars:
+                pieces.append(current)
+                current = word
+            else:
+                current = f"{current} {word}".strip()
+        pieces.append(current)
+    merged: list[str] = []
+    for piece in pieces:
+        if merged and len(merged[-1]) + len(piece) + 1 <= max_chars:
+            merged[-1] = f"{merged[-1]} {piece}"
+        else:
+            merged.append(piece)
+    return merged
 
 
 def chunk_document(doc_id: str, text: str, max_chars: int = 420) -> list[Chunk]:
-    """Layout-aware markdown/paragraph chunker preserving section headers."""
+    """Markdown-aware chunker: splits on headings and blank lines, keeps the section title.
+
+    List items and table rows stay on their own lines so that two unrelated items are never
+    read as one sentence. Fenced code blocks are skipped.
+    """
     chunks: list[Chunk] = []
-    current_section = "root"
-    buffer: list[str] = []
-    idx = 0
+    section = "root"
+    buffer = ""
+    in_fence = False
 
     def flush() -> None:
-        nonlocal idx
-        joined = " ".join(buffer).strip()
-        if joined:
-            idx += 1
-            chunks.append(
-                Chunk(
-                    chunk_id=f"{doc_id}#c{idx}",
-                    doc_id=doc_id,
-                    section=current_section,
-                    text=joined,
-                )
-            )
-        buffer.clear()
+        nonlocal buffer
+        if buffer:
+            chunks.append(Chunk(f"{doc_id}#c{len(chunks) + 1}", doc_id, section, buffer))
+        buffer = ""
 
-    for line in text.splitlines():
-        stripped = line.strip()
+    for raw in text.splitlines():
+        stripped = raw.strip()
+        if stripped.startswith(("```", "~~~")):
+            flush()
+            in_fence = not in_fence
+            continue
+        if in_fence:
+            continue
         if not stripped:
             flush()
             continue
-        if stripped.startswith("#"):
+        if re.match(r"#{1,6}(\s|$)", stripped):
             flush()
-            current_section = stripped.lstrip("#").strip() or "root"
+            section = clean_markdown(stripped.lstrip("#")) or "root"
             continue
-        if sum(len(x) for x in buffer) + len(stripped) > max_chars:
-            flush()
-        buffer.append(stripped)
+        is_block = bool(re.match(r"([-*+]\s|\d+\.\s|\|)", stripped))
+        line = clean_markdown(re.sub(r"^([-*+]|\d+\.)\s+", "", stripped))
+        for piece in _wrap(line, max_chars):
+            if buffer and len(buffer) + len(piece) + 1 > max_chars:
+                flush()
+            if buffer:
+                buffer += ("\n" if is_block else " ") + piece
+            else:
+                buffer = piece
     flush()
     return chunks
 
 
+def _trim_name(name: str) -> str:
+    words = name.split()
+    while words and words[0].lower() in _STOP_ENTITIES:
+        words.pop(0)
+    while words and words[-1].lower() in _STOP_ENTITIES:
+        words.pop()
+    return " ".join(words)
+
+
 def extract_entities(text: str) -> list[str]:
-    """Extracts capitalized multi-word technical entities and acronyms."""
-    raw = re.findall(
-        r"\b(?:[A-Z][A-Za-z0-9_-]{1,}(?:\s+[A-Z][A-Za-z0-9_-]{1,}){0,2})\b",
-        text,
-    )
-    stop = {"The", "This", "That", "These", "When", "Where", "While", "For", "In", "On", "At", "To", "It"}
-    seen: list[str] = []
-    for item in raw:
-        clean = item.strip()
-        if clean in stop or len(clean) < 2:
-            continue
-        if clean not in seen:
-            seen.append(clean)
-    return seen
+    """Extracts capitalized names and acronyms (up to three words)."""
+    seen: dict[str, None] = {}
+    for sentence in split_sentences(text):
+        for item in re.findall(rf"\b{_NAME}\b", sentence):
+            name = _trim_name(item)
+            if len(name) >= 2:
+                seen.setdefault(name)
+    return list(seen)
 
 
 def extract_triples(chunk: Chunk) -> list[Triple]:
-    """Extracts typed (subject, relation, object) triples + co-occurrence links from a chunk."""
+    """Extracts (subject, relation, object) triples plus co-occurrence links from a chunk.
+
+    This is pattern matching, not a language model: it finds `Name verb Name` statements.
+    """
     triples: list[Triple] = []
     seen: set[tuple[str, str, str]] = set()
+    linked: set[frozenset[str]] = set()
 
-    for sent in re.split(r"(?<=[.!?])\s+", chunk.text):
+    def add(subject: str, relation: str, obj: str) -> None:
+        key = (subject, relation, obj)
+        if subject.lower() != obj.lower() and key not in seen:
+            seen.add(key)
+            linked.add(frozenset((subject.lower(), obj.lower())))
+            triples.append(Triple(subject, relation, obj, chunk.chunk_id))
+
+    for sentence in split_sentences(chunk.text):
         for pattern, rel_type in _RELATION_PATTERNS:
-            for m in pattern.finditer(sent):
-                subj = m.group(1).strip()
-                verb = m.group(2).strip().upper().replace(" ", "_")
-                obj = m.group(3).strip()
-                if subj.lower() == obj.lower():
-                    continue
-                rel = f"{rel_type}:{verb}"
-                key = (subj, rel, obj)
-                if key not in seen:
-                    seen.add(key)
-                    triples.append(Triple(subj, rel, obj, chunk.chunk_id))
+            for m in pattern.finditer(sentence):
+                subject, obj = _trim_name(m.group(1)), _trim_name(m.group(3))
+                if subject and obj:
+                    add(subject, f"{rel_type}:{m.group(2).upper().replace(' ', '_')}", obj)
 
-    # Add intra-chunk co-occurrence links between extracted entities for multi-hop recall
-    ents = extract_entities(chunk.text)
-    for i in range(len(ents)):
-        for j in range(i + 1, min(len(ents), i + 4)):
-            key = (ents[i], "CO_OCCURS", ents[j])
-            if key not in seen and ents[i] != ents[j]:
-                seen.add(key)
-                triples.append(Triple(ents[i], "CO_OCCURS", ents[j], chunk.chunk_id))
+    entities = extract_entities(chunk.text)
+    for i, first in enumerate(entities):
+        for second in entities[i + 1 : i + 4]:
+            if frozenset((first.lower(), second.lower())) not in linked:
+                add(first, "CO_OCCURS", second)
 
     return triples
