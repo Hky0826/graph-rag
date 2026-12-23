@@ -64,3 +64,28 @@ def test_relations_stop_at_the_name():
         ("AuroraRouter", "uses", "TokenVault")
     ]
     assert extract_relations("Gunicorn is a WSGI server.") == []
+
+
+def test_django_style_rst_in_txt_files():
+    text = (
+        "======\nModels\n======\n\n.. _fields:\n\nSee :doc:`the guide </topics/db>` and :setting:`DEBUG`.\n\n"
+        ".. versionadded:: 5.2\n\n.. class:: CharField(max_length)\n\n    Holds a short string.\n"
+    )
+    chunks = chunk_document("ref/models.txt", text)
+    everything = "\n".join(c.text for c in chunks)
+    assert chunks[0].title == "Models"
+    assert "See the guide and DEBUG." in everything
+    assert "New in version 5.2" in everything
+    assert "CharField(max_length)" in everything and "Holds a short string." in everything
+    assert ".." not in everything
+
+
+def test_front_matter_title_notes_and_shortcodes():
+    text = (
+        '---\ntitle: "Taints and Tolerations"\nweight: 40\n---\n\n<!-- overview -->\n\n'
+        'A {{< glossary_tooltip text="node" term_id="node" >}} can repel pods.\n\n'
+        ':::note Careful\n\nThis part matters.\n\n:::\n'
+    )
+    [chunk] = chunk_document("taints.md", text)
+    assert chunk.title == "Taints and Tolerations"
+    assert chunk.text == "A node can repel pods.\n\nCareful\n\nThis part matters."

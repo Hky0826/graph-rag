@@ -1,11 +1,12 @@
 """Loads text and markdown files from disk into a retriever."""
 from __future__ import annotations
 
+import time
 from pathlib import Path
 
 from graph_rag.retriever import HybridGraphRetriever
 
-SUFFIXES = {".md", ".markdown", ".txt", ".rst"}
+SUFFIXES = {".md", ".mdx", ".markdown", ".txt", ".rst"}
 SKIP_DIRS = {"node_modules", "venv", "__pycache__", "dist", "build"}
 
 
@@ -32,9 +33,40 @@ def find_documents(paths: list[str]) -> list[tuple[str, Path]]:
     return list(found.values())
 
 
-def load_paths(retriever: HybridGraphRetriever, paths: list[str]) -> int:
-    """Indexes every document under `paths` and returns how many there were."""
-    documents = find_documents(paths)
-    for doc_id, path in documents:
-        retriever.index_document(doc_id, path.read_text(encoding="utf-8", errors="replace"))
-    return len(documents)
+class Library:
+    """Keeps a retriever in step with files on disk."""
+
+    def __init__(self, retriever: HybridGraphRetriever, paths: list[str]) -> None:
+        self.retriever = retriever
+        self.paths = paths
+        self._seen: dict[str, tuple[int, int]] = {}
+        self._checked = 0.0
+        self.version = 0  # goes up whenever the documents change
+
+    def __len__(self) -> int:
+        return len(self._seen)
+
+    def refresh(self, every: float = 0) -> bool:
+        """Indexes new and changed files and drops deleted ones. Returns whether anything changed.
+
+        With `every`, does nothing if the last look at the disk was less than that many seconds ago.
+        """
+        if every and time.monotonic() - self._checked < every:
+            return False
+        found = {}
+        for doc_id, path in find_documents(self.paths):
+            try:
+                stat = path.stat()
+                found[doc_id] = (stat.st_mtime_ns, stat.st_size)
+                if self._seen.get(doc_id) != found[doc_id]:
+                    self.retriever.index_document(doc_id, path.read_text(encoding="utf-8", errors="replace"))
+            except FileNotFoundError:  # deleted while we were looking
+                found.pop(doc_id, None)
+        gone = self._seen.keys() - found.keys()
+        for doc_id in gone:
+            self.retriever.remove_document(doc_id)
+        changed = found != self._seen
+        self.version += changed
+        self._seen = found
+        self._checked = time.monotonic()
+        return changed

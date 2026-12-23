@@ -5,7 +5,8 @@ thing in there with how they relate, and a way to check whether what an LLM wrot
 is actually in them.
 
 It runs locally, in plain Python, with nothing else to install: no API key, no vector database, no
-model download. It reads Markdown, reStructuredText and text files.
+model download. It reads Markdown, reStructuredText and text files. If you already run a local
+model, for example with Ollama, it can use that to search by meaning too.
 
 ![Search results for a question about Flask's documentation, with a map of related names](docs/search.png)
 
@@ -17,7 +18,8 @@ pip install git+https://github.com/Hky0826/graph-rag
 graph-rag serve path/to/docs     # then open http://127.0.0.1:8095
 ```
 
-Leave out the path to get a small demo. Everything also works from the terminal:
+Leave out the path to get a small demo. You can keep it open while you write: files that change are
+picked up on the next search. Everything also works from the terminal:
 
 ```console
 $ graph-rag query "How does Flask relate to WSGI?" flask/docs -k 1
@@ -33,9 +35,26 @@ no    Flask uses Mustache.
 `verify` exits with 1 when something is unsupported, so you can use it in a script. It also takes
 `@file` or `-` for standard input.
 
+## Searching by meaning
+
+By default a question has to share words with the page that answers it. Add an embedding model and it
+doesn't. With [Ollama](https://ollama.com):
+
+```bash
+ollama pull all-minilm
+graph-rag serve path/to/docs --semantic all-minilm
+```
+
+Any server with an OpenAI-style `/v1/embeddings` endpoint works, such as LM Studio or llama.cpp:
+give its address with `--embed-url`. If it wants a key, put that in `GRAPH_RAG_API_KEY`. Your
+documents are sent to that server, so mind where it runs.
+
+The first start embeds every passage, which takes minutes for big docs on a CPU. The vectors are
+kept in `~/.cache/graph-rag`, so after that only changed passages are embedded.
+
 ## With a coding assistant
 
-`graph-rag mcp` serves the same three things (search, connections, answer check) over
+`graph-rag mcp` serves the same things (search, reading a page, connections, answer check) over
 [MCP](https://modelcontextprotocol.io). In Claude Code:
 
 ```bash
@@ -64,9 +83,9 @@ print(check_answer("AuroraRouter uses QuantumCache.", docs).claims[0].reason)
 # QuantumCache does not appear in the source
 ```
 
-Out of the box, search goes by words and spelling. To search by meaning, pass a function that turns
-text into a vector, for example `HybridGraphRetriever(embed=model.encode)` with
-sentence-transformers.
+Indexing the same name again replaces the document, and `remove_document` drops it. To search by
+meaning, pass a function that takes a list of texts and returns their vectors, for example
+`HybridGraphRetriever(embed=model.encode)` with sentence-transformers.
 
 ## Checking an answer
 
@@ -79,37 +98,37 @@ a flag as "go and look".
 
 ## How it finds things
 
-Documents are cut into passages at headings. Three rankings are made: BM25 over the words, cosine
-similarity over vectors, and a walk through a graph of names. They are merged with reciprocal rank
-fusion.
+Documents are cut into passages at headings. Passages are ranked with BM25, over four-letter pieces of
+words instead of whole ones, so "scheduling" finds "schedule" and a typo usually doesn't matter. The
+page a passage is on counts too. With an embedding model there is a second ranking by vector
+similarity, and reciprocal rank fusion merges the two.
 
 The graph comes from pattern matching. Capitalized names become nodes, "X uses Y" and about 30
 similar phrases become arrows, and names in the same paragraph get a weaker link. That works well
 for docs about services, libraries and products, and poorly for prose with few proper names. It is
-English only.
+English only. It shows how things connect, and doesn't measurably improve the search, so it only gets
+a small say in the ranking.
 
-Does the graph help search? On real docs, not measurably. These are 36 questions about Flask's docs, scored by whether a
-right page is among the first results:
+### How well
 
-| | top 1 | top 3 | top 5 |
-|---|---|---|---|
-| keyword (BM25) | 0.75 | 0.89 | 0.92 |
-| hashed vectors | 0.67 | 0.81 | 0.92 |
-| graph | 0.17 | 0.17 | 0.17 |
-| keyword + vectors | 0.81 | 0.97 | 0.97 |
-| all three, equal weight | 0.69 | 0.94 | 0.97 |
-| all three, default weights | 0.81 | 0.97 | 0.97 |
+Share of questions with a right page among the first three results:
 
-So by default the graph gets a small say in the ranking, and its main job is showing how things
-connect. It does help when the answer is spread over several pages that name each other: on a small
-made-up set of such questions, the share of needed pages in the top 5 goes from 0.89 to 0.97.
+| docs | files | questions | default | with an embedding model |
+|---|---|---|---|---|
+| Flask | 76 | 36 | 0.94 | 0.97 |
+| Kubernetes | 589 | 30 | 0.77 | 0.87 |
+| Django | 621 | 30 | 0.73 | 0.87 |
+| FastAPI | 144 | 30 | 0.83 | 0.97 |
 
-The weights were picked using these same questions, so expect somewhat lower numbers on your own
-docs. [`benchmarks/`](benchmarks) has both sets and the script.
+The settings were picked using the first three sets, so FastAPI is the fairest number: its questions
+were written before any search was run on those docs. The sets are small, so a few points either way
+mean nothing. The model is all-MiniLM-L6-v2, the one Ollama calls `all-minilm`.
+[`benchmarks/`](benchmarks) has the questions and the script.
 
 ## Good to know
 
-- The index lives in memory and is rebuilt at each start. Flask's docs (76 files) take under a second.
+- The index lives in memory and is rebuilt at each start. That takes under a second for Flask's docs
+  (76 files) and about five for Django's (621 files).
 - The web page has no login. It listens on 127.0.0.1 unless you change `--host`.
 
 ## Working on it

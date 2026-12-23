@@ -3,14 +3,19 @@ from __future__ import annotations
 
 import json
 import re
+import sys
+import threading
+from collections import Counter
 from dataclasses import asdict
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from os.path import commonprefix
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 from urllib.parse import parse_qs, urlparse
 
 from graph_rag import demo
 from graph_rag.ingest import Chunk
+from graph_rag.loader import Library
 from graph_rag.retriever import HybridGraphRetriever, RetrievalHit
 from graph_rag.text import stem, tokenize
 from graph_rag.verifier import check_answer
@@ -30,28 +35,45 @@ LOOPBACK = {"127.0.0.1", "localhost", "::1"}
 MAX_BODY = 1_000_000
 
 
+def _matches(word: str, wanted: set[str]) -> bool:
+    """True for a query word or a close form of one, such as "scheduling" for "schedule"."""
+    if word in wanted:
+        return True
+    shared = (len(commonprefix([word, w])) / max(len(word), len(w)) for w in wanted if word[:5] == w[:5])
+    return len(word) > 5 and any(share >= 0.7 for share in shared)
+
+
 class Explorer:
     """Turns retriever results into what the page needs."""
 
     def __init__(self, retriever: HybridGraphRetriever, source: str) -> None:
         self.retriever = retriever
         self.source = source
-        self.names_by_chunk: dict[str, list[str]] = {}
-        for node, info in retriever.graph.nodes.items():
-            for chunk_id in info["chunks"]:
-                self.names_by_chunk.setdefault(chunk_id, []).append(info["label"])
+        self._graph = None
+        self._names: dict[str, list[str]] = {}
+
+    def _names_in(self, chunk_id: str) -> list[str]:
+        graph = self.retriever.graph
+        if graph is not self._graph:  # the documents changed
+            self._graph, self._names = graph, {}
+            for info in graph.nodes.values():
+                for c in info["chunks"]:
+                    self._names.setdefault(c, []).append(info["label"])
+        return self._names.get(chunk_id, [])
 
     def _passage(self, item: Chunk | RetrievalHit, query: str = "") -> dict[str, Any]:
         wanted = set(tokenize(query))
-        marks = {w for w in re.findall(r"[A-Za-z0-9_]+", item.text) if stem(w.lower()) in wanted}
+        marks = {w for w in set(re.findall(r"[A-Za-z0-9_]+", item.text)) if _matches(stem(w.lower()), wanted)}
         return {
             "id": item.chunk_id,
+            "page": item.doc_id,
+            "line": item.line,
             "where": f"{item.doc_id}:{item.line}",
             "title": item.title,
             "section": item.section,
             "text": item.text,
             "marks": sorted(marks),
-            "names": self.names_by_chunk.get(item.chunk_id, []),
+            "names": self._names_in(item.chunk_id),
             "ranks": getattr(item, "ranks", {}),
         }
 
@@ -83,6 +105,20 @@ class Explorer:
             "map": r.graph.neighborhood(focus, limit=max(12, len(focus)), path=paths[0] if paths else ()),
         }
 
+    def page(self, doc_id: str) -> dict[str, Any] | None:
+        r = self.retriever
+        chunks = r.passages(doc_id)
+        if not chunks:
+            return None
+        names = Counter(name for c in chunks for name in self._names_in(c.chunk_id))
+        busiest = [r.graph.canonical(name) for name, _ in names.most_common(3)]
+        return {
+            "id": doc_id,
+            "title": chunks[0].title or doc_id,
+            "passages": [self._passage(c) for c in chunks],
+            "map": r.graph.neighborhood(busiest, limit=12),
+        }
+
     def entity(self, node: str) -> dict[str, Any] | None:
         r = self.retriever
         if node not in r.graph.nodes:
@@ -111,9 +147,14 @@ class Explorer:
 
 
 def create_server(
-    retriever: HybridGraphRetriever, host: str = "127.0.0.1", port: int = 8095, source: str = "demo"
+    retriever: HybridGraphRetriever,
+    host: str = "127.0.0.1",
+    port: int = 8095,
+    source: str = "demo",
+    library: Library | None = None,
 ) -> ThreadingHTTPServer:
     explorer = Explorer(retriever, source)
+    lock = threading.Lock()  # a refresh must not change the index under a search
 
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, format: str, *args: Any) -> None:
@@ -130,6 +171,21 @@ def create_server(
 
         def _json(self, payload: Any, status: int = 200) -> None:
             self._send(status, json.dumps(payload).encode(), "application/json")
+
+        def _answer(self, find: Callable[[str], dict[str, Any] | None], argument: str) -> None:
+            try:
+                with lock:
+                    if library:
+                        library.refresh(every=2)
+                    found = find(argument)
+            except OSError as error:  # the embedding server or the disk
+                print(error, file=sys.stderr)
+                self._json({"error": str(error)}, 502)
+                return
+            if found is None:
+                self._json({"error": "That is not in these documents."}, 404)
+            else:
+                self._json({**found, "version": library.version if library else 0})
 
         def _host_allowed(self) -> bool:
             # A loopback server answers only to loopback names. Otherwise a web page could use
@@ -149,13 +205,16 @@ def create_server(
             if url.path in FILES:
                 name, content_type = FILES[url.path]
                 self._send(200, (STATIC / name).read_bytes(), content_type)
+            elif url.path == "/api/version":
+                self._answer(lambda _: {}, "")
             elif url.path == "/api/overview":
-                self._json(explorer.overview())
+                self._answer(lambda _: explorer.overview(), "")
             elif url.path == "/api/search":
-                self._json(explorer.search(query.get("q", [""])[0]))
+                self._answer(explorer.search, query.get("q", [""])[0])
             elif url.path == "/api/entity":
-                found = explorer.entity(query.get("id", [""])[0])
-                self._json(found or {"error": "no such name"}, 200 if found else 404)
+                self._answer(explorer.entity, query.get("id", [""])[0])
+            elif url.path == "/api/page":
+                self._answer(explorer.page, query.get("id", [""])[0])
             else:
                 self._json({"error": "not found"}, 404)
 
@@ -175,6 +234,6 @@ def create_server(
             except (ValueError, KeyError, TypeError) as error:
                 self._json({"error": f"bad request: {error}"}, 400)
                 return
-            self._json(explorer.check(answer))
+            self._answer(explorer.check, answer)
 
     return ThreadingHTTPServer((host, port), Handler)

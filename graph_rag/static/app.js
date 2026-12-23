@@ -16,11 +16,24 @@ function h(tag, props, ...children) {
   return node;
 }
 
-async function get(url, options) {
+async function request(url, options) {
   const response = await fetch(url, options);
   const data = await response.json();
-  if (!response.ok) throw new Error(data.error);
+  if (!response.ok) throw Object.assign(new Error(data.error), { answered: true });
   return data;
+}
+
+async function get(url, options) {
+  const data = await request(url, options);
+  if (data.version !== corpus?.version) await loadCorpus();  // first visit, or files changed on disk
+  return data;
+}
+
+async function loadCorpus() {
+  corpus = await request('/api/overview');
+  idOf = new Map(corpus.names.map(n => [n.label, n.id]));
+  $('about').textContent = `${corpus.source === 'demo' ? 'Demo documents' : corpus.source}: ` +
+    `${count(corpus.files, 'file')}, ${count(corpus.passages, 'passage')}, ${count(corpus.names.length, 'name')}.`;
 }
 
 const count = (n, one, many = one + 's') => `${n.toLocaleString()} ${n === 1 ? one : many}`;
@@ -85,12 +98,16 @@ function passageBody(passage) {
   return body;
 }
 
+const pageLink = (doc, line, label) =>
+  h('a', { href: `#/page/${encodeURIComponent(doc)}/${line}` }, label);
+
 function passageView(passage) {
   const ranks = Object.entries(passage.ranks).map(([channel, rank]) => `${channel} #${rank}`).join(', ');
   return h('article', { className: 'passage' },
     h('div', { className: 'top' },
       h('h2', {}, passage.section || passage.title || passage.where),
-      h('span', { className: 'mono soft', title: ranks && 'Rank by channel: ' + ranks }, passage.where)),
+      h('span', { className: 'mono soft', title: ranks && 'Rank by channel: ' + ranks },
+        pageLink(passage.page, passage.line, passage.where))),
     passageBody(passage));
 }
 
@@ -160,6 +177,24 @@ async function searchPage(query) {
     hasMap ? h('aside', {}, map(data.map)) : null));
 }
 
+async function docPage(id, line) {
+  const data = await get('/api/page?id=' + encodeURIComponent(id));
+  const wanted = data.passages.findLast(p => p.line <= line);
+  let section = data.title, target;
+  const parts = data.passages.flatMap(passage => {
+    const heading = passage.section && passage.section !== section ? h('h2', {}, section = passage.section) : null;
+    const body = passageBody(passage);
+    if (passage === wanted) { body.classList.add('wanted'); target = heading || body; }
+    return [heading, body];
+  });
+  const hasMap = data.map.nodes.length > 1;
+  show(data.title, h('div', { className: hasMap ? 'split' : '' },
+    h('div', { className: 'page' },
+      h('div', { className: 'above' }, h('h1', {}, data.title), h('span', { className: 'mono soft' }, data.id)), parts),
+    hasMap ? h('aside', {}, map(data.map)) : null));
+  if (wanted !== data.passages[0]) target?.scrollIntoView();
+}
+
 async function namePage(id) {
   const data = await get('/api/entity?id=' + encodeURIComponent(id));
   const stated = data.relations.filter(r => r.stated), nearby = data.relations.filter(r => !r.stated);
@@ -227,11 +262,11 @@ async function route() {
   try {
     if (page === 'search' && argument) await searchPage(argument);
     else if (page === 'name') await namePage(argument);
-    else if (page === 'check') checkPage();
-    else indexPage();
+    else if (page === 'page') await docPage(decodeURIComponent(rest[0]), Number(rest[1]));
+    else if (page === 'check') { await get('/api/version'); checkPage(); }
+    else { await get('/api/version'); indexPage(); }
   } catch (error) {
-    show('Error', h('p', {}, error.message === 'no such name' ? 'That name is not in these documents.'
-      : 'The server did not answer. Is graph-rag still running?'));
+    show('Error', h('p', {}, error.answered ? error.message : 'The server did not answer. Is graph-rag still running?'));
   }
 }
 
@@ -248,11 +283,5 @@ addEventListener('keydown', event => {
   }
 });
 
-get('/api/overview').then(data => {
-  corpus = data;
-  idOf = new Map(data.names.map(n => [n.label, n.id]));
-  $('q').placeholder = 'Ask a question or type a name';
-  $('about').textContent = `${data.source === 'demo' ? 'Demo documents' : data.source}: ` +
-    `${count(data.files, 'file')}, ${count(data.passages, 'passage')}, ${count(data.names.length, 'name')}.`;
-  route();
-});
+$('q').placeholder = 'Ask a question or type a name';
+route();

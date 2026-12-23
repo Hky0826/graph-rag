@@ -19,7 +19,8 @@ def retriever():
         ("TokenVault uses AuroraRouter for request signing.", "other way round"),
         ("AuroraRouter uses QuantumCache for request signing.", "QuantumCache"),
         ("Keys have 512 bits.", "512"),
-        ("The office closes early on Fridays in summer.", "Nothing in the documents"),
+        ("The office closes early on Fridays in summer.", "Fridays"),
+        ("Xylophones.", "Nothing in the documents"),
     ],
 )
 def test_unsupported(retriever, claim, reason):

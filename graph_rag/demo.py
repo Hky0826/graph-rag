@@ -1,7 +1,7 @@
 """A few pages about a made-up platform, used when no documents are given."""
 from __future__ import annotations
 
-from graph_rag.retriever import HybridGraphRetriever
+from graph_rag.retriever import Embedder, HybridGraphRetriever
 
 QUESTION = "How does AuroraRouter protect BillingDB?"
 
@@ -57,8 +57,8 @@ from StreamCore. SlackRelay does not retry, so PagerHub also sends an email.
 }
 
 
-def demo_retriever() -> HybridGraphRetriever:
-    retriever = HybridGraphRetriever()
+def demo_retriever(embed: Embedder | None = None) -> HybridGraphRetriever:
+    retriever = HybridGraphRetriever(embed)
     for doc_id, text in DOCUMENTS.items():
         retriever.index_document(doc_id, text)
     return retriever
