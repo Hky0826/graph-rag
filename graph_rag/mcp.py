@@ -9,11 +9,13 @@ import json
 import sys
 from typing import Any, TextIO
 
+from graph_rag.loader import Library
 from graph_rag.retriever import HybridGraphRetriever
 from graph_rag.verifier import check_answer
 
 MODERN = "2026-07-28"
 LEGACY = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"]
+PAGE_LIMIT = 20_000  # characters
 META = "io.modelcontextprotocol/"
 
 
@@ -36,6 +38,12 @@ TOOLS = [
         "Search the indexed documentation. Returns passages with their file, line and chunk id.",
         "query",
         "A question or keywords",
+    ),
+    _tool(
+        "read_page",
+        "Read a page of the documentation, when a passage from search_docs is not enough.",
+        "file",
+        "The file as search_docs shows it. Add a line number, as in guide.md:40, to start there",
     ),
     _tool(
         "find_connections",
@@ -61,17 +69,22 @@ class RpcError(Exception):
 
 
 class McpServer:
-    def __init__(self, retriever: HybridGraphRetriever, version: str) -> None:
+    def __init__(self, retriever: HybridGraphRetriever, version: str, library: Library | None = None) -> None:
         self.retriever = retriever
+        self.library = library
         self.info = {"name": "graph-rag", "version": version}
 
     def _call(self, name: str, text: str) -> str:
         r = self.retriever
+        if self.library:
+            self.library.refresh(every=2)
         if name == "search_docs":
             hits = r.search(text, top_k=6)
             return "\n\n".join(
                 f"{h.doc_id}:{h.line}  {h.section}  [chunk:{h.chunk_id}]\n{h.text}" for h in hits
             ) or "Nothing found."
+        if name == "read_page":
+            return self._page(text.strip())
         if name == "find_connections":
             chains = []
             for path in r.connections(text):
@@ -84,6 +97,27 @@ class McpServer:
         return "\n".join(
             f"{c.status}: {c.sentence}" + (f"\n  {c.reason}" if c.reason else "") for c in report.claims
         ) or "There is nothing to check."
+
+    def _page(self, where: str) -> str:
+        doc_id, _, line = where.rpartition(":")
+        if not (doc_id and line.isdigit()):
+            doc_id, line = where, "1"
+        passages = self.retriever.passages(doc_id)
+        if not passages:
+            return f"There is no file called {doc_id}."
+        # The last passage that starts at or before the line, and everything after it.
+        first = max((i for i, c in enumerate(passages) if c.line <= int(line)), default=0)
+        section, parts, size = None, [], 0
+        for c in passages[first:]:
+            if size > PAGE_LIMIT:
+                parts.append(f"The page goes on. Read {doc_id}:{c.line} for the rest.")
+                break
+            if c.section != section:
+                section = c.section
+                parts.append(f"## {section}")
+            parts.append(c.text)
+            size += len(c.text)
+        return "\n\n".join(parts)
 
     def _result(self, method: str, params: dict[str, Any]) -> dict[str, Any]:
         capabilities = {"tools": {}}
@@ -111,7 +145,11 @@ class McpServer:
             if not isinstance(text, str) or not text.strip():
                 message = f"{argument} must be a non-empty string"
                 return {"content": [{"type": "text", "text": message}], "isError": True}
-            return {"content": [{"type": "text", "text": self._call(tool["name"], text)}], "isError": False}
+            try:
+                answer, failed = self._call(tool["name"], text), False
+            except OSError as error:  # the embedding server or the disk
+                answer, failed = str(error), True
+            return {"content": [{"type": "text", "text": answer}], "isError": failed}
         raise RpcError(-32601, f"unknown method: {method}")
 
     def handle(self, message: Any) -> dict[str, Any] | None:

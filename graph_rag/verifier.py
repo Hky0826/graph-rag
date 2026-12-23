@@ -101,11 +101,11 @@ def _judge(claim: str, evidence: dict[str, str]) -> tuple[str, float, str | None
 
     numbers = sorted(_numbers(claim) - _numbers(combined))
     if numbers:
-        return reject(f"{_list(numbers)} does not appear in the source", numbers)
+        return reject(f"{_list(numbers)} {'does' if len(numbers) == 1 else 'do'} not appear in the source", numbers)
 
     unknown = [name for name in extract_entities(claim) if not set(tokenize(name)) <= known]
     if unknown:
-        return reject(f"{_list(unknown)} does not appear in the source")
+        return reject(f"{_list(unknown)} {'does' if len(unknown) == 1 else 'do'} not appear in the source")
 
     stated = _relations(combined)
     for subject, kind, obj in _relations(claim):
@@ -137,7 +137,9 @@ def _check_claim(sentence: str, retrieved: dict[str, str], citable: dict[str, st
     # Without a citation, one passage has to support the whole claim, not a mix of several.
     order = {SUPPORTED: 2, WEAK: 1, UNSUPPORTED: 0}
     verdicts = [_judge(claim, {cid: text}) for cid, text in retrieved.items()] or [_judge(claim, {})]
-    return ClaimVerdict(sentence, *_reorder([], max(verdicts, key=lambda v: (order[v[0]], v[1]))))
+    # On a tie, the shorter reason is the one that lists fewer missing names.
+    best = max(verdicts, key=lambda v: (order[v[0]], v[1], -len(v[4])))
+    return ClaimVerdict(sentence, *_reorder([], best))
 
 
 def _reorder(cited: list[str], verdict: tuple) -> tuple:

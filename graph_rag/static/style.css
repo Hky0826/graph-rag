@@ -72,9 +72,12 @@ p + .passage, .links + .passage { margin-top: 24px; }
 .passage { padding: 18px 0 14px; border-top: 1px solid var(--rule); }
 .passage:first-child { border-top: 0; padding-top: 0; }
 .passage .top { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: baseline; gap: 2px 16px; margin-bottom: 6px; }
-.passage .body { max-width: 68ch; overflow-wrap: break-word; }
-.passage ul { margin: 0 0 10px; padding-left: 20px; }
-.passage pre { margin: 0 0 12px; padding: 10px 12px; background: var(--code); overflow-x: auto; font: 13px/1.5 PlexMono, ui-monospace, monospace; }
+.body { max-width: 68ch; overflow-wrap: break-word; }
+.body ul { margin: 0 0 10px; padding-left: 20px; }
+.body pre { margin: 0 0 12px; padding: 10px 12px; background: var(--code); overflow-x: auto; font: 13px/1.5 PlexMono, ui-monospace, monospace; }
+.page h2 { margin: 26px 0 8px; }
+.page h2, .page .wanted { scroll-margin-top: 20px; }
+.page .wanted { border-left: 4px solid var(--marker); margin-left: -16px; padding-left: 12px; }
 mark { background: var(--marker); color: inherit; }
 .name { text-decoration-style: dotted; }
 

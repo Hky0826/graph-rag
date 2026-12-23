@@ -52,7 +52,10 @@ def test_graph_is_rebuilt_after_indexing_more(retriever):
 
 
 def test_custom_embedding_is_used():
-    r = HybridGraphRetriever(embed=lambda text: [1.0, 0.0] if "cat" in text.lower() or "feline" in text else [0.0, 1.0])
+    def embed(texts):
+        return [[1.0, 0.0] if "cat" in text.lower() or "feline" in text else [0.0, 1.0] for text in texts]
+
+    r = HybridGraphRetriever(embed)
     r.index_document("a.md", "The cat sleeps.")
     r.index_document("b.md", "The car is parked.")
     assert r.search("feline")[0].doc_id == "a.md"
@@ -81,5 +84,26 @@ def test_edge_cases(retriever):
     assert retriever.search("zzzqqq") == []
     assert retriever.search("kettle", top_k=0) == []
     assert HybridGraphRetriever().search("anything") == []
-    with pytest.raises(ValueError):
-        retriever.index_document("gateway.md", "Again.")
+
+
+def test_other_word_forms_and_typos_match(retriever):
+    assert retriever.search("where do they sign it")[0].doc_id == "gateway.md"
+    assert retriever.search("ketle")[0].doc_id == "kitchen.md"
+
+
+def test_indexing_a_document_again_replaces_it(retriever):
+    before = len(retriever.chunks)
+    retriever.index_document("kitchen.md", "# Kitchen\n\nThe MokaPot uses PaperFilter.")
+    assert len(retriever.chunks) == before
+    assert retriever.search("kettle") == []
+    assert "mokapot" in retriever.graph.nodes
+    retriever.remove_document("kitchen.md")
+    assert "mokapot" not in retriever.graph.nodes
+    assert retriever.passages("kitchen.md") == []
+
+
+def test_one_long_page_does_not_fill_the_results():
+    r = HybridGraphRetriever()
+    r.index_document("long.md", "\n\n".join(f"## Part {i}\n\nA lantern hangs here." for i in range(9)))
+    r.index_document("short.md", "Somewhere in this rather different page a lantern is mentioned.")
+    assert [h.doc_id for h in r.search("lantern")] == ["long.md", "long.md", "short.md"]

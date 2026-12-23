@@ -3,8 +3,9 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
+from html import unescape
 
-from graph_rag.text import prose, split_sentences, strip_markup
+from graph_rag.text import HTML_TAG, prose, split_sentences, strip_markup
 
 CO_OCCURS = "appears with"
 
@@ -56,15 +57,26 @@ _NOT_NAMES = frozenset(
     note now of on once one only optional or other our over page removed result results return returns see
     set she should since so some such than that the their them then there these they this those
     through to two under unless until up use used using we what when where whether which while who
-    why will with without yes you your""".split()
+    why will with without yes you your
+    add allow allowed assign build calling change check choose configure configuring create define delete
+    deploy deploying disable enable ensure fix fixed generate get getting import include install make
+    managing prevented raises read refactor remove replace requires run running start therefore tweak
+    unlike update upgrade uses write""".split()
 )
 
 _RULE = re.compile(r"([=\-~^*+#\"'.])\1{2,}")
 _LIST_ITEM = re.compile(r"(?:[-*+]|\d+[.)])\s")
 _CODE_DIRECTIVE = re.compile(r"\.\. (?:code-block|sourcecode|code)::")
+_VERSION_DIRECTIVES = {
+    "versionadded": "New in version",
+    "versionchanged": "Changed in version",
+    "deprecated": "Deprecated since version",
+}
 _SKIPPED_DIRECTIVE = re.compile(
-    r"\.\. (?:toctree|image|figure|module|currentmodule|auto\w+|include|_[^:]*:|\|)"
+    r"\.\. (?:toctree|image|figure|module|currentmodule|auto\w+|include|index|_[^:]*:|\|)"
 )
+_RST_SIGNS = re.compile(r"^\.\. [\w-]+::|:[a-z-]+:`|^\.\. _[^:]+:|\w``", re.MULTILINE)
+_BOX_MARKER = re.compile(r"(?:!!!|\?\?\?\+?|///|:::)\s*[\w-]*\s*(.*)")  # MkDocs and Docusaurus notes
 
 
 @dataclass
@@ -79,14 +91,36 @@ def _indent(line: str) -> int:
     return len(line) - len(line.lstrip())
 
 
+def is_rst(doc_id: str, text: str) -> bool:
+    """Whether to read a file as reStructuredText. Some projects, like Django, keep it in .txt."""
+    name = doc_id.lower()
+    if name.endswith(".rst"):
+        return True
+    return name.endswith(".txt") and len(_RST_SIGNS.findall(text)) >= 3
+
+
+def _front_matter(lines: list[str]) -> tuple[int, str]:
+    """The number of lines of YAML at the top of a Markdown file, and the title they set."""
+    if not lines or lines[0].strip() != "---":
+        return 0, ""
+    for number, line in enumerate(lines[1:80], 1):
+        if line.strip() == "---":
+            titles = (re.match(r"title:\s*(.+)", x) for x in lines[1:number])
+            title = next((t.group(1).strip().strip("\"'") for t in titles if t), "")
+            return number + 1, title
+    return 0, ""
+
+
 def _blocks(text: str, rst: bool) -> tuple[list[_Block], str]:
     """Reads a document into paragraphs and code blocks. Returns them with the document title."""
+    if not rst:
+        text = re.sub(r"<!--.*?-->", lambda m: "\n" * m.group(0).count("\n"), text, flags=re.DOTALL)
     lines = text.expandtabs(4).splitlines()
     blocks: list[_Block] = []
-    section, title = "", ""
     paragraph: list[str] = []
     start = 0
-    i = 0
+    i, title = _front_matter(lines)
+    section = title
 
     def end_paragraph() -> None:
         if paragraph:
@@ -103,16 +137,16 @@ def _blocks(text: str, rst: bool) -> tuple[list[_Block], str]:
             body.pop()
         if body:
             margin = min(_indent(b) for b in body if b.strip())
-            blocks.append(_Block("\n".join(b[margin:].rstrip() for b in body), line, section, True))
+            code = "\n".join(b[margin:].rstrip() for b in body)
+            if "<font" in code or "<span" in code:  # colored terminal output
+                code = unescape(HTML_TAG.sub("", code))
+            blocks.append(_Block(code, line, section, True))
 
     def indented_after(index: int, margin: int) -> int:
         """Index of the first line after `index` that is not blank and not indented past margin."""
         while index < len(lines) and (not lines[index].strip() or _indent(lines[index]) > margin):
             index += 1
         return index
-
-    if lines and lines[0].strip() == "---" and "---" in (x.strip() for x in lines[1:40]):
-        i = next(n for n in range(1, len(lines)) if lines[n].strip() == "---") + 1  # front matter
 
     while i < len(lines):
         raw = lines[i]
@@ -140,7 +174,27 @@ def _blocks(text: str, rst: bool) -> tuple[list[_Block], str]:
             elif _SKIPPED_DIRECTIVE.match(line) or "::" not in line:
                 i = end
             else:
-                i += 1  # note, warning and similar: the indented body is ordinary prose
+                # A note or a described function: keep its argument, then read the body as prose.
+                name, argument = (part.strip() for part in line[2:].split("::", 1))
+                if argument and name in _VERSION_DIRECTIVES:
+                    argument = f"{_VERSION_DIRECTIVES[name]} {argument}"
+                if argument:
+                    start = i
+                    paragraph.append(argument)
+                    end_paragraph()
+                i += 1
+            continue
+        if rst and re.fullmatch(r":[\w-]+:.*", line) and not paragraph:
+            i += 1  # an option of the directive above
+            continue
+        box = None if rst else _BOX_MARKER.match(line)
+        if box:
+            end_paragraph()
+            if box.group(1):
+                start = i
+                paragraph.append(box.group(1).strip("\"' |"))
+                end_paragraph()
+            i += 1
             continue
 
         if not line:
@@ -219,7 +273,7 @@ def chunk_document(doc_id: str, text: str, max_chars: int = 700) -> list[Chunk]:
     A passage never crosses a heading. Code keeps its line breaks and is fenced with ``` so that
     readers of the chunk can tell it from prose.
     """
-    blocks, title = _blocks(text, rst=doc_id.lower().endswith(".rst"))
+    blocks, title = _blocks(text, rst=is_rst(doc_id, text))
     chunks: list[Chunk] = []
     parts: list[str] = []
     line, section = 1, ""
