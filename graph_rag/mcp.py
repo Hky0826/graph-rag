@@ -11,7 +11,7 @@ from typing import Any, TextIO
 
 from graph_rag.loader import Library
 from graph_rag.retriever import HybridGraphRetriever
-from graph_rag.verifier import check_answer
+from graph_rag.verifier import Asker, check_answer
 
 MODERN = "2026-07-28"
 LEGACY = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"]
@@ -69,9 +69,16 @@ class RpcError(Exception):
 
 
 class McpServer:
-    def __init__(self, retriever: HybridGraphRetriever, version: str, library: Library | None = None) -> None:
+    def __init__(
+        self,
+        retriever: HybridGraphRetriever,
+        version: str,
+        library: Library | None = None,
+        judge: Asker | None = None,
+    ) -> None:
         self.retriever = retriever
         self.library = library
+        self.judge = judge
         self.info = {"name": "graph-rag", "version": version}
 
     def _call(self, name: str, text: str) -> str:
@@ -93,7 +100,7 @@ class McpServer:
                     "\n".join(f"{s['source']} {s['relation']} {s['target']}  ({s['where'][0]})" for s in steps)
                 )
             return "\n\n".join(chains) or "The documentation does not link these."
-        report = check_answer(text, r)
+        report = check_answer(text, r, judge=self.judge)
         return "\n".join(
             f"{c.status}: {c.sentence}" + (f"\n  {c.reason}" if c.reason else "") for c in report.claims
         ) or "There is nothing to check."

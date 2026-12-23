@@ -89,3 +89,14 @@ def test_front_matter_title_notes_and_shortcodes():
     [chunk] = chunk_document("taints.md", text)
     assert chunk.title == "Taints and Tolerations"
     assert chunk.text == "A node can repel pods.\n\nCareful\n\nThis part matters."
+
+
+def test_myst_directives_and_roles():
+    text = (
+        "# Testing\n\nThe {class}`CliRunner` runs commands.\n\n```{note} Careful\nIt is not thread safe.\n```\n\n"
+        "```{code-block} python\n:caption: cat.py\n\nimport click\n```\n\n```{toctree}\nother\n```\n"
+    )
+    [chunk] = chunk_document("testing.md", text)
+    assert chunk.text == (
+        "The CliRunner runs commands.\n\nCareful\n\nIt is not thread safe.\n\n```\nimport click\n```"
+    )

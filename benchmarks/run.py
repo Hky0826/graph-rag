@@ -17,7 +17,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
 
 from graph_rag import HybridGraphRetriever  # noqa: E402
-from graph_rag.embeddings import EmbeddingServer  # noqa: E402
+from graph_rag.models import EmbeddingServer  # noqa: E402
 from graph_rag.loader import Library  # noqa: E402
 
 DOCS = {

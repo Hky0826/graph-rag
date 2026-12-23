@@ -1,35 +1,41 @@
-"""Loads text and markdown files from disk into a retriever."""
+"""Finds documents on disk or behind a GitHub link and loads them into a retriever."""
 from __future__ import annotations
 
 import time
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
+from graph_rag.cache import cache_folder
+from graph_rag.github import fetch, is_link
 from graph_rag.retriever import HybridGraphRetriever
 
 SUFFIXES = {".md", ".mdx", ".markdown", ".txt", ".rst"}
 SKIP_DIRS = {"node_modules", "venv", "__pycache__", "dist", "build"}
 
 
-def find_documents(paths: list[str]) -> list[tuple[str, Path]]:
+def locate(paths: list[str]) -> list[tuple[str, Path]]:
+    """Returns (name, path) pairs, downloading what is behind GitHub links."""
+    return [fetch(p, SUFFIXES, cache_folder()) if is_link(p) else (Path(p).as_posix(), Path(p)) for p in paths]
+
+
+def find_documents(roots: list[tuple[str, Path]]) -> list[tuple[str, Path]]:
     """Returns (doc_id, path) pairs. Folders are searched recursively, skipping hidden ones.
 
-    Ids are relative to the folder if there is just one, and the paths as given otherwise.
+    Ids are relative to the folder if there is just one, and start with its name otherwise.
     """
     found: dict[Path, tuple[str, Path]] = {}
-    for raw in paths:
-        root = Path(raw)
+    for name, root in roots:
         if root.is_file():
-            found.setdefault(root.resolve(), (root.as_posix(), root))
+            found.setdefault(root.resolve(), (name, root))
         elif root.is_dir():
             for path in sorted(root.rglob("*")):
                 inside = path.relative_to(root)
                 if any(p.startswith(".") or p in SKIP_DIRS for p in inside.parts):
                     continue
                 if path.is_file() and path.suffix.lower() in SUFFIXES:
-                    doc_id = (inside if len(paths) == 1 else path).as_posix()
+                    doc_id = (inside if len(roots) == 1 else PurePosixPath(name) / inside).as_posix()
                     found.setdefault(path.resolve(), (doc_id, path))
         else:
-            raise FileNotFoundError(f"no such file or directory: {raw}")
+            raise FileNotFoundError(f"no such file or directory: {root}")
     return list(found.values())
 
 
@@ -38,7 +44,7 @@ class Library:
 
     def __init__(self, retriever: HybridGraphRetriever, paths: list[str]) -> None:
         self.retriever = retriever
-        self.paths = paths
+        self.roots = locate(paths)
         self._seen: dict[str, tuple[int, int]] = {}
         self._checked = 0.0
         self.version = 0  # goes up whenever the documents change
@@ -54,7 +60,7 @@ class Library:
         if every and time.monotonic() - self._checked < every:
             return False
         found = {}
-        for doc_id, path in find_documents(self.paths):
+        for doc_id, path in find_documents(self.roots):
             try:
                 stat = path.stat()
                 found[doc_id] = (stat.st_mtime_ns, stat.st_size)
