@@ -1,6 +1,6 @@
 # graph-rag
 
-Point it at a folder of docs. It gives you a search that quotes the source, an index of every named
+Point it at a folder of docs, or at a GitHub link. It gives you a search that quotes the source, an index of every named
 thing in there with how they relate, and a way to check whether what an LLM wrote about those docs
 is actually in them.
 
@@ -16,7 +16,11 @@ model, for example with Ollama, it can use that to search by meaning too.
 pip install git+https://github.com/Hky0826/graph-rag
 
 graph-rag serve path/to/docs     # then open http://127.0.0.1:8095
+graph-rag serve https://github.com/pallets/flask
 ```
+
+A link to a repository uses its `docs` folder. Link to another folder, branch or tag to use that.
+Only public repositories work.
 
 Leave out the path to get a small demo. You can keep it open while you write: files that change are
 picked up on the next search. Everything also works from the terminal:
@@ -46,7 +50,7 @@ graph-rag serve path/to/docs --semantic all-minilm
 ```
 
 Any server with an OpenAI-style `/v1/embeddings` endpoint works, such as LM Studio or llama.cpp:
-give its address with `--embed-url`. If it wants a key, put that in `GRAPH_RAG_API_KEY`. Your
+give its address with `--model-url`. If it wants a key, put that in `GRAPH_RAG_API_KEY`. Your
 documents are sent to that server, so mind where it runs.
 
 The first start embeds every passage, which takes minutes for big docs on a CPU. The vectors are
@@ -91,10 +95,28 @@ meaning, pass a function that takes a list of texts and returns their vectors, f
 
 ![Three sentences checked against the demo documents, one of them flagged](docs/check.png)
 
-The check compares words. It notices numbers and names that aren't in the source, citations to
-passages that don't exist, a "not" that came or went, and "A uses B" turned into "B uses A". It can't
-tell that a paraphrase is correct, and it won't catch a false sentence made of the right words. Read
-a flag as "go and look".
+By default the check compares words. It notices numbers and names that aren't in the source, citations
+to passages that don't exist, a "not" that came or went, and "A uses B" turned into "B uses A". It
+can't tell that a paraphrase is correct, and it won't catch a false sentence made of the right words.
+Read a flag as "go and look".
+
+A small local language model does this better. Give `serve`, `verify` or `mcp` one with `--judge`, and
+it reads the closest passages for each sentence and decides whether they say the same:
+
+```bash
+ollama pull qwen2.5:3b
+graph-rag verify @answer.txt path/to/docs --judge qwen2.5:3b
+```
+
+On 160 short claims about the four sets of docs below, half of them false:
+
+| | true ones accepted | false ones accepted |
+|---|---|---|
+| comparing words | 60 of 80 | 24 of 80 |
+| with qwen2.5 3B | 68 of 80 | 2 of 80 |
+
+So it lets little through, but still flags some correct sentences. It takes a few seconds for each
+sentence on a four-core CPU.
 
 ## How it finds things
 
@@ -123,7 +145,7 @@ Share of questions with a right page among the first three results:
 The settings were picked using the first three sets, so FastAPI is the fairest number: its questions
 were written before any search was run on those docs. The sets are small, so a few points either way
 mean nothing. The model is all-MiniLM-L6-v2, the one Ollama calls `all-minilm`.
-[`benchmarks/`](benchmarks) has the questions and the script.
+[`benchmarks/`](benchmarks) has the questions, the claims and the scripts.
 
 ## Good to know
 

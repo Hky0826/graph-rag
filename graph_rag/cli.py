@@ -7,7 +7,7 @@ from dataclasses import asdict
 from pathlib import Path
 
 from graph_rag import __version__, demo
-from graph_rag.embeddings import EmbeddingServer
+from graph_rag.models import EmbeddingServer, Judge
 from graph_rag.graph import GraphEdge
 from graph_rag.loader import Library
 from graph_rag.mcp import McpServer
@@ -17,7 +17,7 @@ from graph_rag.verifier import GroundingReport, check_answer
 
 
 def load(args: argparse.Namespace) -> tuple[HybridGraphRetriever, Library | None]:
-    embed = EmbeddingServer(args.embed_url, args.semantic) if args.semantic else None
+    embed = EmbeddingServer(args.model_url, args.semantic) if args.semantic else None
     if not args.paths:
         print("No path given, using the demo documents.", file=sys.stderr)
         return demo.demo_retriever(embed), None
@@ -67,20 +67,25 @@ def main(argv: list[str] | None = None) -> int:
     documents = argparse.ArgumentParser(add_help=False)
     documents.add_argument("--semantic", metavar="MODEL", help="also search by meaning, using this embedding model")
     documents.add_argument(
+        "--model-url",
         "--embed-url",
         metavar="URL",
         default="http://localhost:11434/v1",
-        help="OpenAI-style server that runs the model (default: a local Ollama)",
+        help="OpenAI-style server that runs the models (default: a local Ollama)",
     )
 
     def add_paths(p: argparse.ArgumentParser) -> None:  # last, so that a question or answer comes first
-        p.add_argument("paths", nargs="*", help="files or folders to index (default: a small demo)")
+        p.add_argument("paths", nargs="*", help="files, folders or GitHub links to index (default: a small demo)")
+
+    def add_judge(p: argparse.ArgumentParser) -> None:
+        p.add_argument("--judge", metavar="MODEL", help="let this language model check answers, not just words")
 
     commands.add_parser("demo", help="run one search and one answer check on the demo documents")
 
     p = commands.add_parser("serve", parents=[documents], help="open the web explorer")
     p.add_argument("--host", default="127.0.0.1")
     p.add_argument("--port", type=int, default=8095)
+    add_judge(p)
     add_paths(p)
 
     p = commands.add_parser("query", parents=[documents], help="search from the terminal")
@@ -91,15 +96,18 @@ def main(argv: list[str] | None = None) -> int:
 
     p = commands.add_parser("verify", parents=[documents], help="check an answer; exits with 1 if a claim is unsupported")
     p.add_argument("answer", help="the answer, @file to read a file, or - for standard input")
+    add_judge(p)
     p.add_argument("--json", action="store_true")
     add_paths(p)
 
     p = commands.add_parser("mcp", parents=[documents], help="serve the documents to a coding assistant over MCP (stdio)")
+    add_judge(p)
     add_paths(p)
 
     args = parser.parse_args(argv)
     try:
         retriever, library = (demo.demo_retriever(), None) if args.command == "demo" else load(args)
+        judge = Judge(args.model_url, args.judge) if getattr(args, "judge", None) else None
         if args.command == "verify":
             answer = args.answer
             if answer == "-":
@@ -126,7 +134,10 @@ def main(argv: list[str] | None = None) -> int:
         return 0 if print_search(retriever, args.question, args.top_k) else 1
 
     if args.command == "verify":
-        report = check_answer(answer, retriever)
+        try:
+            report = check_answer(answer, retriever, judge=judge)
+        except OSError as error:
+            parser.error(str(error))
         if args.json:
             print(json.dumps(asdict(report), indent=2))
         else:
@@ -134,11 +145,11 @@ def main(argv: list[str] | None = None) -> int:
         return 1 if report.has_unsupported else 0
 
     if args.command == "mcp":
-        McpServer(retriever, __version__, library).serve()
+        McpServer(retriever, __version__, library, judge).serve()
         return 0
 
     source = ", ".join(args.paths) or "demo"
-    server = create_server(retriever, args.host, args.port, source, library)
+    server = create_server(retriever, args.host, args.port, source, library, judge)
     print(f"http://{args.host}:{server.server_address[1]}  (Ctrl+C to stop)")
     try:
         server.serve_forever()

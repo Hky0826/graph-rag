@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import re
+from os.path import commonprefix
 
 STOPWORDS = frozenset(
     """a an and are as at be by can do does for from how i if in is it its my of on or our that the
@@ -38,6 +39,16 @@ def tokenize(text: str) -> list[str]:
         for w in re.findall(r"[a-z0-9_]+(?:-[a-z0-9_]+)*", text.lower())
         if len(w) > 1 and w not in STOPWORDS
     ]
+
+
+def appears_in(word: str, words: set[str]) -> bool:
+    """Whether the word, or a close form of it such as "scheduling" for "schedule", is in the set."""
+    if word in words:
+        return True
+    if len(word) < 5:
+        return False
+    alike = (w for w in words if w[:4] == word[:4])
+    return any(len(commonprefix([word, w])) >= 0.65 * max(len(word), len(w)) for w in alike)
 
 
 def ngrams(text: str, size: int = 4) -> list[str]:
@@ -77,6 +88,7 @@ def strip_markup(text: str) -> str:
     text = re.sub(r"!\[[^\]]*\](?:\([^)]*\)|\[[^\]]*\])", "", text)
     text = re.sub(r"\[([^\]]*)\](?:\([^)]*\)|\[[^\]]*\])", r"\1", text)
     text = HTML_TAG.sub("", text)
+    text = re.sub(r"\{[\w:-]+\}(?=`)", "", text)  # roles in MyST Markdown
     text = re.sub(r":[a-z:-]+:`[~!]?([^`<]+?)(?:\s*<[^>]*>)?`", r"\1", text)
     text = re.sub(r"`([^`<]+?)\s*<[^>]*>`__?", r"\1", text)
     text = re.sub(r"`([^`]+)`__?", r"\1", text)

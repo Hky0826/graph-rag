@@ -8,17 +8,16 @@ import threading
 from collections import Counter
 from dataclasses import asdict
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from os.path import commonprefix
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Sequence
 from urllib.parse import parse_qs, urlparse
 
 from graph_rag import demo
 from graph_rag.ingest import Chunk
 from graph_rag.loader import Library
 from graph_rag.retriever import HybridGraphRetriever, RetrievalHit
-from graph_rag.text import stem, tokenize
-from graph_rag.verifier import check_answer
+from graph_rag.text import appears_in, stem, tokenize
+from graph_rag.verifier import Asker, check_answer
 
 STATIC = Path(__file__).parent / "static"
 FILES = {
@@ -35,18 +34,11 @@ LOOPBACK = {"127.0.0.1", "localhost", "::1"}
 MAX_BODY = 1_000_000
 
 
-def _matches(word: str, wanted: set[str]) -> bool:
-    """True for a query word or a close form of one, such as "scheduling" for "schedule"."""
-    if word in wanted:
-        return True
-    shared = (len(commonprefix([word, w])) / max(len(word), len(w)) for w in wanted if word[:5] == w[:5])
-    return len(word) > 5 and any(share >= 0.7 for share in shared)
-
-
 class Explorer:
     """Turns retriever results into what the page needs."""
 
-    def __init__(self, retriever: HybridGraphRetriever, source: str) -> None:
+    def __init__(self, retriever: HybridGraphRetriever, source: str, judge: Asker | None = None) -> None:
+        self.judge = judge
         self.retriever = retriever
         self.source = source
         self._graph = None
@@ -63,7 +55,7 @@ class Explorer:
 
     def _passage(self, item: Chunk | RetrievalHit, query: str = "") -> dict[str, Any]:
         wanted = set(tokenize(query))
-        marks = {w for w in set(re.findall(r"[A-Za-z0-9_]+", item.text)) if _matches(stem(w.lower()), wanted)}
+        marks = {w for w in set(re.findall(r"[A-Za-z0-9_]+", item.text)) if appears_in(stem(w.lower()), wanted)}
         return {
             "id": item.chunk_id,
             "page": item.doc_id,
@@ -91,6 +83,7 @@ class Explorer:
             ],
             "clusters": [c for c in clusters if len(c) > 2],
             "map": graph.neighborhood([busiest] if busiest else [], limit=16),
+            "judge": self.judge is not None,
             "example": {"question": demo.QUESTION, "answer": demo.ANSWER} if self.source == "demo" else None,
         }
 
@@ -136,8 +129,9 @@ class Explorer:
             "map": r.graph.neighborhood([node], limit=12),
         }
 
-    def check(self, answer: str) -> dict[str, Any]:
-        report = check_answer(answer, self.retriever)
+    def check(self, answer: str, ask: bool = False) -> dict[str, Any]:
+        """Compares words, which is quick, or with `ask` has the language model read the passages."""
+        report = check_answer(answer, self.retriever, judge=self.judge if ask else None)
         claims = []
         for claim in report.claims:
             chunk = self.retriever.chunks.get(claim.best_evidence_chunk or "")
@@ -152,9 +146,18 @@ def create_server(
     port: int = 8095,
     source: str = "demo",
     library: Library | None = None,
+    judge: Asker | None = None,
 ) -> ThreadingHTTPServer:
-    explorer = Explorer(retriever, source)
     lock = threading.Lock()  # a refresh must not change the index under a search
+
+    def ask(claim: str, passages: Sequence[str]) -> str:
+        lock.release()  # a model can take seconds, and does not touch the index
+        try:
+            return judge(claim, passages)
+        finally:
+            lock.acquire()
+
+    explorer = Explorer(retriever, source, ask if judge else None)
 
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, format: str, *args: Any) -> None:
@@ -228,12 +231,13 @@ def create_server(
                 length = int(self.headers.get("Content-Length", "0"))
                 if not 0 < length <= MAX_BODY:
                     raise ValueError("the body is empty or too large")
-                answer = json.loads(self.rfile.read(length))["answer"]
+                body = json.loads(self.rfile.read(length))
+                answer = body["answer"]
                 if not isinstance(answer, str):
                     raise ValueError("answer must be a string")
             except (ValueError, KeyError, TypeError) as error:
                 self._json({"error": f"bad request: {error}"}, 400)
                 return
-            self._answer(explorer.check, answer)
+            self._answer(lambda text: explorer.check(text, ask=bool(body.get("ask"))), answer)
 
     return ThreadingHTTPServer((host, port), Handler)

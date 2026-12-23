@@ -215,9 +215,10 @@ async function namePage(id) {
 function claimView(claim) {
   const [kind, verdict] = { SUPPORTED: ['ok', 'Matches the source'], WEAKLY_SUPPORTED: ['weak', 'Partly matches'],
                             UNSUPPORTED: ['no', 'Not supported'] }[claim.status];
-  return h('div', { className: 'claim ' + kind },
+  return h('div', { className: 'claim ' + (claim.waiting ? '' : kind) },
     h('div', { className: 'said' }, h('span', {}, claim.sentence)),
-    h('div', { className: 'note' }, h('b', {}, verdict), claim.reason ? h('br') : null, claim.reason),
+    claim.waiting ? h('div', { className: 'note soft' }, 'Reading the source')
+      : h('div', { className: 'note' }, h('b', {}, verdict), claim.reason ? h('br') : null, claim.reason),
     claim.source ? h('details', {},
       h('summary', { className: 'mono soft' }, (kind === 'no' ? 'closest passage: ' : '') + claim.source.where),
       passageView(claim.source)) : null);
@@ -228,25 +229,41 @@ function checkPage() {
   const input = h('textarea', { id: 'answer', value: draft, oninput: () => { draft = input.value; } });
   const render = () => {
     if (!checked) return;
-    const bad = checked.claims.filter(c => c.status === 'UNSUPPORTED').length;
+    const bad = checked.claims.filter(c => c.status === 'UNSUPPORTED' && !c.waiting).length;
+    const waiting = checked.claims.filter(c => c.waiting).length;
     results.replaceChildren(
       h('h2', { style: 'margin:28px 0 12px' }, checked.claims.length
-        ? `${bad} of ${count(checked.claims.length, 'sentence')} not supported` : 'Nothing to check in that text.'),
+        ? `${bad} of ${count(checked.claims.length, 'sentence')} not supported` + (waiting ? ` so far, ${waiting} to go` : '') : 'Nothing to check in that text.'),
       ...checked.claims.map(claimView));
   };
-  const run = async event => {
+  const run = event => {
     event?.preventDefault();
     if (!draft.trim()) return;
-    checked = await get('/api/check', { method: 'POST', headers: { 'Content-Type': 'application/json' },
-                                        body: JSON.stringify({ answer: draft }) });
+    check().catch(error => {
+      checked = null;
+      results.replaceChildren(h('p', { style: 'margin-top:20px' }, error.answered ? error.message : 'The server did not answer.'));
+    });
+  };
+  const check = async () => {
+    const post = body => get('/api/check', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+                                             body: JSON.stringify(body) });
+    const mine = checked = await post({ answer: draft });
+    if (corpus.judge) mine.claims.forEach(c => { c.waiting = true; });
     render();
+    // A language model takes a few seconds for each sentence, so show them as they come in.
+    for (let i = 0; corpus.judge && i < mine.claims.length && checked === mine; i++) {
+      const [claim] = (await post({ answer: mine.claims[i].sentence, ask: true })).claims;
+      mine.claims[i] = claim;
+      if (checked === mine) render();
+    }
   };
   show('Check an answer',
     h('h1', {}, 'Check an answer'),
     h('form', { onsubmit: run, style: 'max-width:760px;margin-top:12px' },
       h('label', { htmlFor: 'answer' },
         'Paste what a model wrote about these documents. Each sentence is compared with the passages it should come from. ' +
-        'It compares words, not meaning, so read the flagged ones yourself.'),
+        (corpus.judge ? 'A language model does the reading and can be wrong, so look at the flagged ones yourself.'
+          : 'It compares words, not meaning, so read the flagged ones yourself.')),
       input, h('button', {}, 'Check')),
     results);
   render();

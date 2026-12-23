@@ -75,6 +75,9 @@ _VERSION_DIRECTIVES = {
 _SKIPPED_DIRECTIVE = re.compile(
     r"\.\. (?:toctree|image|figure|module|currentmodule|auto\w+|include|index|_[^:]*:|\|)"
 )
+_MYST_DIRECTIVE = re.compile(r"(?:`{3,}|~{3,})\{([\w:-]+)\}\s*(.*)")  # Sphinx in Markdown
+_CODE_NAMES = {"code-block", "sourcecode", "code", "code-cell", "eval-rst"}
+_SKIPPED_NAMES = {"toctree", "image", "figure", "include", "contents", "currentmodule", "module"}
 _RST_SIGNS = re.compile(r"^\.\. [\w-]+::|:[a-z-]+:`|^\.\. _[^:]+:|\w``", re.MULTILINE)
 _BOX_MARKER = re.compile(r"(?:!!!|\?\?\?\+?|///|:::)\s*[\w-]*\s*(.*)")  # MkDocs and Docusaurus notes
 
@@ -158,7 +161,21 @@ def _blocks(text: str, rst: bool) -> tuple[list[_Block], str]:
             close = i + 1
             while close < len(lines) and not lines[close].strip().startswith(fence.group(1)):
                 close += 1
-            add_code(lines[i + 1 : close], i + 2)
+            body = i + 1
+            directive = _MYST_DIRECTIVE.match(line)
+            if directive:
+                while body < close and re.match(r"\s*:[\w-]+:", lines[body]):
+                    body += 1
+            if directive and directive.group(1) not in _CODE_NAMES:
+                # A note or similar: keep its title, then read what is inside as usual.
+                if directive.group(2) and directive.group(1) not in _SKIPPED_NAMES:
+                    start = i
+                    paragraph.append(directive.group(2))
+                    end_paragraph()
+                lines[close : close + 1] = [""]
+                i = close if directive.group(1) in _SKIPPED_NAMES else body
+                continue
+            add_code(lines[body:close], body + 1)
             i = close + 1
             continue
 

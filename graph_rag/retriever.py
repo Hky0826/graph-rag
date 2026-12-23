@@ -7,7 +7,7 @@ from array import array
 from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 from operator import mul
-from typing import Any, Callable, Iterable, Sequence
+from typing import Any, Callable, Iterable, Iterator, Sequence
 
 from graph_rag.graph import GraphEdge, KnowledgeGraph
 from graph_rag.ingest import Chunk, Triple, chunk_document, extract_triples
@@ -56,6 +56,12 @@ class _BM25:
         for term in self._terms.pop(key):
             del self._postings[term][key]
         self._total -= self._lengths.pop(key)
+
+    def rarity(self, terms: Sequence[str]) -> float:
+        """0 if every entry has all the terms, 1 if one of them is in no more than one entry."""
+        size = len(self._lengths)
+        fewest = min((len(self._postings.get(term, ())) for term in terms), default=size)
+        return math.log((size + 1) / (fewest + 1)) / math.log((size + 1) / 2) if size > 1 else 1.0
 
     def scores(self, terms: Sequence[str]) -> dict[str, float]:
         scores: dict[str, float] = defaultdict(float)
@@ -163,6 +169,20 @@ class HybridGraphRetriever:
         """True for a word like "Request" that the documents mostly write in lower case."""
         word = stem(name.lower())
         return bool(re.fullmatch(r"[A-Z][a-z]+", name)) and self._lower[word] > self._capitalized[word]
+
+    def rarity(self, word: str) -> float:
+        """How much a word says about what a text is about: near 0 for one that is everywhere."""
+        return min(1.0, self._passages.rarity(ngrams(word)))
+
+    def nearby(self, chunk_id: str) -> list[Chunk]:
+        """A passage with the ones right before and after it."""
+        ids = self._documents[self.chunks[chunk_id].doc_id].chunk_ids
+        at = ids.index(chunk_id)
+        return [self.chunks[c] for c in ids[max(0, at - 1) : at + 2]]
+
+    def matching(self, query: str) -> Iterator[Chunk]:
+        """Every passage that shares words with the query, best first."""
+        return (self.chunks[c] for c in self._rank_keyword(query))
 
     def _rank_keyword(self, query: str) -> list[str]:
         terms = ngrams(query)
